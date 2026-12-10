@@ -3,8 +3,12 @@
 Aggregates the images of each past day into the ``daily_analysis_result`` table,
 using ``compute_daily_results`` of the sentinel-rat-dashboard data model.
 
-Run the scheduler, which aggregates every night at ANALYSIS_TIME (in ANALYSIS_TZ)
-all past days that have images not aggregated yet::
+A day runs from ANALYSIS_TIME (by default noon) on its date to ANALYSIS_TIME on the
+next date (in ANALYSIS_TZ), so that a whole night falls into one day (see
+``day_bounds`` of sentinel-rat-dashboard).
+
+Run the scheduler, which aggregates every day at ANALYSIS_TIME (in ANALYSIS_TZ), when
+a day ends, all past days that have images not aggregated yet::
 
     python -m sentinel_rat_pipeline.daily_analysis
 
@@ -25,10 +29,10 @@ import logging
 import signal
 import sys
 import threading
-from datetime import date, datetime, time, timedelta
+from datetime import UTC, date, datetime, time, timedelta
 from zoneinfo import ZoneInfo
 
-from dashboard.db.analysis_result import daily_analysis_result_crud
+from dashboard.db.analysis_result import DAY_START, daily_analysis_result_crud, day_of
 from sqlalchemy import Engine, create_engine
 from sqlalchemy.orm import Session
 
@@ -58,11 +62,18 @@ def run_day(engine: Engine, day: date, tz: str, recompute: bool = False) -> bool
     return True
 
 
+def current_day(tz: str) -> date:
+    """Return the day (from ANALYSIS_TIME to ANALYSIS_TIME in tz) that is running
+    now, which can't be aggregated yet. Before ANALYSIS_TIME, it is the day of
+    yesterday's date."""
+    return day_of(datetime.now(UTC), tz)
+
+
 def run_pending(engine: Engine, tz: str, today: date | None = None) -> bool:
-    """Aggregate every day before today (in tz) that has images not aggregated
-    yet, e.g. yesterday, days missed while not running, or days with late images.
-    Return False if a day failed."""
-    today = today or datetime.now(ZoneInfo(tz)).date()
+    """Aggregate every day before today (the current day, see current_day) that has
+    images not aggregated yet, e.g. the day that ended last, days missed while not
+    running, or days with late images. Return False if a day failed."""
+    today = today or current_day(tz)
     try:
         with Session(engine) as session:
             days = daily_analysis_result_crud.pending_days(session, before=today, tz=tz)
@@ -78,10 +89,11 @@ def run_pending(engine: Engine, tz: str, today: date | None = None) -> bool:
 
 
 def run_recompute_all(engine: Engine, tz: str, today: date | None = None) -> bool:
-    """Rebuild the results of every day before today (in tz) with the configured
-    thresholds. Return False if it failed. A camera and day that was skipped, since
-    some of its images were deleted, keeps its results and is not a failure."""
-    today = today or datetime.now(ZoneInfo(tz)).date()
+    """Rebuild the results of every day before today (the current day, see
+    current_day) with the configured thresholds. Return False if it failed. A camera
+    and day that was skipped, since some of its images were deleted, keeps its
+    results and is not a failure."""
+    today = today or current_day(tz)
     try:
         with Session(engine) as session:
             result = daily_analysis_result_crud.recompute_all(
@@ -159,7 +171,7 @@ def main(argv: list[str] | None = None) -> int:
         prog="python -m sentinel_rat_pipeline.daily_analysis",
         description=(
             "Aggregate the stored detections per day. Without options, run the "
-            "scheduler, which aggregates every night at ANALYSIS_TIME."
+            "scheduler, which aggregates every day at ANALYSIS_TIME."
         ),
     )
     mode = parser.add_mutually_exclusive_group()
@@ -171,7 +183,10 @@ def main(argv: list[str] | None = None) -> int:
     mode.add_argument(
         "--date",
         type=date.fromisoformat,
-        help="aggregate one day (YYYY-MM-DD, in ANALYSIS_TZ), then exit",
+        help=(
+            "aggregate one day (YYYY-MM-DD: from ANALYSIS_TIME on that date to "
+            "ANALYSIS_TIME on the next date, in ANALYSIS_TZ), then exit"
+        ),
     )
     mode.add_argument(
         "--recompute-all",
@@ -195,7 +210,19 @@ def main(argv: list[str] | None = None) -> int:
     # e.g. after a DB restart, instead of failing the run
     engine = create_engine(settings.database_url, pool_pre_ping=True)
     tz = settings.analysis_tz
-    logger.info("Daily analysis in timezone %s", tz)
+    # the dashboard reads ANALYSIS_TIME itself; both must see the same value
+    if settings.analysis_time != DAY_START:
+        logger.error(
+            "ANALYSIS_TIME is %s here but %s in sentinel-rat-dashboard",
+            settings.analysis_time,
+            DAY_START,
+        )
+        return 1
+    logger.info(
+        "Daily analysis in timezone %s, days start at %s",
+        tz,
+        DAY_START.isoformat("minutes"),
+    )
 
     if args.date is not None:
         return 0 if run_day(engine, args.date, tz, recompute=args.recompute) else 1

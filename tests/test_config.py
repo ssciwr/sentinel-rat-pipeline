@@ -14,8 +14,8 @@ def test_batch_defaults() -> None:
     assert settings.max_batch_size == 50
     assert settings.process_backlog is True
     assert settings.force_delete_image_in_db is False
-    assert settings.analysis_tz == "Asia/Colombo"
-    assert settings.analysis_time == time(0, 0)
+    assert settings.analysis_tz == "Europe/Berlin"
+    assert settings.analysis_time == time(12, 0)
     assert settings.det_conf_threshold == 0.0
     assert settings.clas_conf_threshold == 0.0
 
@@ -38,15 +38,24 @@ def test_batch_settings_from_env(monkeypatch: pytest.MonkeyPatch) -> None:
 
 def test_analysis_defaults() -> None:
     settings = Settings()
-    assert settings.analysis_tz == "Asia/Colombo"
-    assert settings.analysis_time == time(0, 0)
+    assert settings.analysis_tz == "Europe/Berlin"
+    assert settings.analysis_time == time(12, 0)
+
+
+@pytest.mark.parametrize("value", ["noon", "25:00", "12:00+05:30"])
+def test_analysis_time_must_be_a_local_time(
+    monkeypatch: pytest.MonkeyPatch, value: str
+) -> None:
+    monkeypatch.setenv("ANALYSIS_TIME", value)
+    with pytest.raises(ValidationError):
+        Settings()
 
 
 def test_analysis_settings_from_env(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("ANALYSIS_TZ", "Europe/Berlin")
+    monkeypatch.setenv("ANALYSIS_TZ", "Asia/Colombo")
     monkeypatch.setenv("ANALYSIS_TIME", "00:30")
     settings = Settings()
-    assert settings.analysis_tz == "Europe/Berlin"
+    assert settings.analysis_tz == "Asia/Colombo"
     assert settings.analysis_time == time(0, 30)
 
 

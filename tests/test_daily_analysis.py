@@ -25,7 +25,7 @@ from sqlalchemy.orm import Session
 from sentinel_rat_pipeline import config, daily_analysis, health
 from sentinel_rat_pipeline.config import Settings
 
-TZ = "Asia/Colombo"
+TZ = "Europe/Berlin"
 
 
 def _local(day: date, hour: int) -> datetime:
@@ -303,10 +303,48 @@ def test_main_recompute_requires_date(cli) -> None:
         daily_analysis.main(["--once", "--recompute"])
 
 
+def test_main_refuses_an_analysis_time_other_than_the_dashboards(
+    cli, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _, run_pending = cli
+    monkeypatch.setattr(
+        daily_analysis,
+        "settings",
+        Settings(database_url="postgresql://fake/db", analysis_time=time(6, 0)),
+    )
+
+    assert daily_analysis.main(["--once"]) == 1
+
+    run_pending.assert_not_called()
+
+
 def test_main_requires_database_url(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(daily_analysis, "settings", Settings(database_url=""))
 
     assert daily_analysis.main(["--once"]) == 1
+
+
+@pytest.mark.parametrize(
+    ("now", "expected"),
+    [
+        # before noon, the day that started at noon yesterday is still running
+        (_local(date(2026, 10, 2), 11), date(2026, 10, 1)),
+        (_local(date(2026, 10, 2), 12), date(2026, 10, 2)),
+        (_local(date(2026, 10, 2), 23), date(2026, 10, 2)),
+    ],
+)
+def test_run_pending_aggregates_days_before_the_current_day(
+    monkeypatch: pytest.MonkeyPatch, now: datetime, expected: date
+) -> None:
+    crud = MagicMock()
+    crud.pending_days.return_value = []
+    monkeypatch.setattr(daily_analysis, "daily_analysis_result_crud", crud)
+    monkeypatch.setattr(daily_analysis, "Session", MagicMock())
+    _freeze_now(monkeypatch, now)
+
+    assert daily_analysis.run_pending(MagicMock(), TZ) is True
+
+    assert crud.pending_days.call_args.kwargs == {"before": expected, "tz": TZ}
 
 
 def test_run_pending_reports_failed_lookup(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -335,7 +373,7 @@ def test_main_without_mode_runs_scheduler_until_sigterm(
 
     run_scheduler.assert_called_once()
     _, tz, at, stop = run_scheduler.call_args.args
-    assert (tz, at) == (TZ, time(0, 0))
+    assert (tz, at) == (TZ, time(12, 0))
     run_day.assert_not_called()
     run_pending.assert_not_called()
 
@@ -420,8 +458,10 @@ def test_run_pending_aggregates_past_days_once(engine) -> None:
             ]
         )
     with Session(engine) as session, session.begin():
-        _add_image(session, _local(yesterday, 10), "CAM01_a.jpg")
-        _add_image(session, _local(today, 10), "CAM01_b.jpg")
+        _add_image(session, _local(yesterday, 20), "CAM01_a.jpg")
+        # after midnight, still the night of yesterday
+        _add_image(session, _local(today, 3), "CAM01_c.jpg")
+        _add_image(session, _local(today, 20), "CAM01_b.jpg")
 
     assert daily_analysis.run_pending(engine, TZ, today=today) is True
     # nothing left to aggregate before today
@@ -430,14 +470,18 @@ def test_run_pending_aggregates_past_days_once(engine) -> None:
     with Session(engine) as session:
         rows = session.scalars(select(DailyAnalysisResult)).all()
         assert [(row.start_time, row.taxonomy_count) for row in rows] == [
-            (_local(yesterday, 0), 1)
+            (_local(yesterday, 12), 2)
         ]
         analyzed = dict(
             session.execute(
                 select(ImageCapture.image_path, ImageCapture.analyzed_at.is_not(None))
             ).all()
         )
-        assert analyzed == {"CAM01_a.jpg": True, "CAM01_b.jpg": False}
+        assert analyzed == {
+            "CAM01_a.jpg": True,
+            "CAM01_b.jpg": False,
+            "CAM01_c.jpg": True,
+        }
 
 
 def _seed(engine) -> None:
@@ -479,7 +523,7 @@ def test_run_recompute_all_applies_new_thresholds(
     _seed(engine)
     with Session(engine) as session, session.begin():
         _add_image(
-            session, _local(yesterday, 10), "CAM01_a.jpg"
+            session, _local(yesterday, 20), "CAM01_a.jpg"
         )  # classification confidence 0.8
 
     _use_thresholds(monkeypatch, 0.5)
@@ -502,8 +546,8 @@ def test_run_recompute_all_keeps_results_of_deleted_images(
     yesterday, today = date(2026, 10, 1), date(2026, 10, 2)
     _seed(engine)
     with Session(engine) as session, session.begin():
-        _add_image(session, _local(yesterday, 10), "CAM01_a.jpg")
-        _add_image(session, _local(yesterday, 11), "CAM01_b.jpg")
+        _add_image(session, _local(yesterday, 20), "CAM01_a.jpg")
+        _add_image(session, _local(yesterday, 21), "CAM01_b.jpg")
 
     _use_thresholds(monkeypatch, 0.5)
     assert daily_analysis.run_pending(engine, TZ, today=today) is True

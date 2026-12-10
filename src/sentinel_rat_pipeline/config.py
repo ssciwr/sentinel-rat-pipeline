@@ -30,10 +30,14 @@ class Settings(BaseSettings):
     force_delete_image_in_db: bool = Field(
         default=False, alias="FORCE_DELETE_IMAGE_IN_DB"
     )
-    # the daily analysis aggregates a day from midnight to midnight in this timezone
-    analysis_tz: str = Field(default="Asia/Colombo", alias="ANALYSIS_TZ")
-    # local time (in ANALYSIS_TZ) at which the scheduler runs the daily analysis
-    analysis_time: time = Field(default=time(0, 0), alias="ANALYSIS_TIME")
+    # the daily analysis aggregates a day from ANALYSIS_TIME to ANALYSIS_TIME of the
+    # next date in this timezone
+    analysis_tz: str = Field(default="Europe/Berlin", alias="ANALYSIS_TZ")
+    # local time (in ANALYSIS_TZ) at which the scheduler runs the daily analysis,
+    # which is also when a day starts and ends: each run aggregates the day since
+    # the previous run. Noon by default, so that a whole night falls into one day.
+    # sentinel-rat-dashboard reads the same environment variable; checked at startup
+    analysis_time: time = Field(default=time(12, 0), alias="ANALYSIS_TIME")
     # the daily analysis leaves out results below these confidence thresholds,
     # for all detection and classification models; 0 keeps all results
     det_conf_threshold: float = Field(
@@ -45,6 +49,13 @@ class Settings(BaseSettings):
     # file that exists while the service is healthy, for the Docker healthcheck
     # (see health.py); None writes no file
     health_file: Path | None = Field(default=None, alias="HEALTH_FILE")
+
+    @field_validator("analysis_time")
+    @classmethod
+    def _local_time(cls, value: time) -> time:
+        if value.tzinfo is not None:
+            raise ValueError("must be a local time without timezone (see ANALYSIS_TZ)")
+        return value
 
     @field_validator("analysis_tz")
     @classmethod
