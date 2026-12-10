@@ -10,9 +10,11 @@ from zoneinfo import ZoneInfo
 
 import pytest
 from dashboard.db.data_model import (
+    AnalysisDay,
     Base,
     Camera,
     DailyAnalysisResult,
+    Event,
     ImageCapture,
     MLModel,
     ObjectDetection,
@@ -318,6 +320,24 @@ def test_main_refuses_an_analysis_time_other_than_the_dashboards(
     run_pending.assert_not_called()
 
 
+@pytest.mark.parametrize(
+    "setting", ["event_gap_seconds", "single_image_event_length_seconds"]
+)
+def test_main_refuses_event_settings_other_than_the_dashboards(
+    cli, monkeypatch: pytest.MonkeyPatch, setting: str
+) -> None:
+    _, run_pending = cli
+    monkeypatch.setattr(
+        daily_analysis,
+        "settings",
+        Settings(database_url="postgresql://fake/db", **{setting: 5}),
+    )
+
+    assert daily_analysis.main(["--once"]) == 1
+
+    run_pending.assert_not_called()
+
+
 def test_main_requires_database_url(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(daily_analysis, "settings", Settings(database_url=""))
 
@@ -468,9 +488,15 @@ def test_run_pending_aggregates_past_days_once(engine) -> None:
     assert daily_analysis.run_pending(engine, TZ, today=today) is True
 
     with Session(engine) as session:
+        # the two images of the night are 7 hours apart, so they are two events
         rows = session.scalars(select(DailyAnalysisResult)).all()
-        assert [(row.start_time, row.taxonomy_count) for row in rows] == [
+        assert [(row.analysis_day.start_time, row.event_count) for row in rows] == [
             (_local(yesterday, 12), 2)
+        ]
+        events = session.scalars(select(Event).order_by(Event.start_time)).all()
+        assert [(event.start_time, event.max_n) for event in events] == [
+            (_local(yesterday, 20), 1),
+            (_local(today, 3), 1),
         ]
         analyzed = dict(
             session.execute(
@@ -488,8 +514,8 @@ def _seed(engine) -> None:
     with Session(engine) as session, session.begin():
         session.execute(
             text(
-                "TRUNCATE camera, taxonomy, ml_model, image_capture, "
-                "daily_analysis_result RESTART IDENTITY CASCADE"
+                "TRUNCATE camera, taxonomy, ml_model, image_capture, analysis_day, "
+                "event, daily_analysis_result RESTART IDENTITY CASCADE"
             )
         )
         session.add_all(
@@ -509,11 +535,18 @@ def _use_thresholds(monkeypatch: pytest.MonkeyPatch, clas_threshold: float) -> N
 
 
 def _rows(engine) -> list[tuple[int, float]]:
+    """(event_count, clas_threshold of its analysis day) of the result rows."""
     with Session(engine) as session:
         return [
-            (row.taxonomy_count, row.clas_threshold)
+            (row.event_count, row.analysis_day.clas_threshold)
             for row in session.scalars(select(DailyAnalysisResult))
         ]
+
+
+def _day_thresholds(engine) -> list[float]:
+    """clas_threshold of the analysis days, also of those without events."""
+    with Session(engine) as session:
+        return list(session.scalars(select(AnalysisDay.clas_threshold)))
 
 
 def test_run_recompute_all_applies_new_thresholds(
@@ -534,6 +567,8 @@ def test_run_recompute_all_applies_new_thresholds(
     _use_thresholds(monkeypatch, 0.9)
     assert daily_analysis.run_recompute_all(engine, TZ, today=today) is True
     assert _rows(engine) == []
+    # the day is still analyzed, without events
+    assert _day_thresholds(engine) == [0.9]
 
     _use_thresholds(monkeypatch, 0.3)
     assert daily_analysis.run_recompute_all(engine, TZ, today=today) is True
@@ -562,5 +597,6 @@ def test_run_recompute_all_keeps_results_of_deleted_images(
     # a skipped camera and day is not a failure
     assert daily_analysis.run_recompute_all(engine, TZ, today=today) is True
 
+    # the two images an hour apart are two events, which the day keeps
     assert _rows(engine) == [(2, 0.5)]
     assert "some of its images were deleted" in caplog.text

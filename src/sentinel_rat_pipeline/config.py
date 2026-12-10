@@ -38,6 +38,16 @@ class Settings(BaseSettings):
     # the previous run. Noon by default, so that a whole night falls into one day.
     # sentinel-rat-dashboard reads the same environment variable; checked at startup
     analysis_time: time = Field(default=time(12, 0), alias="ANALYSIS_TIME")
+    # the daily analysis groups the images of a species into events: images at most
+    # this many seconds apart belong to the same event (30 minutes by default)
+    event_gap_seconds: float = Field(default=1800.0, ge=0, alias="EVENT_GAP_SECONDS")
+    # duration of an event whose images were all taken at the same time, e.g. an
+    # event of one image
+    single_image_event_length_seconds: float = Field(
+        default=30.0, ge=0, alias="SINGLE_IMAGE_EVENT_LENGTH_SECONDS"
+    )
+    # sentinel-rat-dashboard reads the same two environment variables; checked at
+    # startup, like ANALYSIS_TIME
     # the daily analysis leaves out results below these confidence thresholds,
     # for all detection and classification models; 0 keeps all results
     det_conf_threshold: float = Field(

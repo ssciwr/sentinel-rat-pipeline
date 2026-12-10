@@ -1,7 +1,11 @@
 """Daily analysis of the stored detections.
 
-Aggregates the images of each past day into the ``daily_analysis_result`` table,
-using ``compute_daily_results`` of the sentinel-rat-dashboard data model.
+Groups the detections of the images of each past day into events, per camera,
+detection model and species, using ``compute_daily_results`` of the
+sentinel-rat-dashboard data model. It writes the ``analysis_day`` (one row per camera
+and day), ``event`` and ``daily_analysis_result`` (the events of a day summarized,
+per detection model and species) tables. Images of a species at most
+EVENT_GAP_SECONDS apart belong to the same event.
 
 A day runs from ANALYSIS_TIME (by default noon) on its date to ANALYSIS_TIME on the
 next date (in ANALYSIS_TZ), so that a whole night falls into one day (see
@@ -17,7 +21,8 @@ Or run it once and exit, e.g. with ``docker run``::
     python -m sentinel_rat_pipeline.daily_analysis --once
     python -m sentinel_rat_pipeline.daily_analysis --date 2026-10-01 [--recompute]
 
-Or rebuild all past days, e.g. after DET_CONF_THRESHOLD or CLAS_CONF_THRESHOLD changed::
+Or rebuild all past days, e.g. after DET_CONF_THRESHOLD, CLAS_CONF_THRESHOLD,
+EVENT_GAP_SECONDS or SINGLE_IMAGE_EVENT_LENGTH_SECONDS changed::
 
     python -m sentinel_rat_pipeline.daily_analysis --recompute-all
 """
@@ -33,6 +38,7 @@ from datetime import UTC, date, datetime, time, timedelta
 from zoneinfo import ZoneInfo
 
 from dashboard.db.analysis_result import DAY_START, daily_analysis_result_crud, day_of
+from dashboard.db.event import EVENT_GAP, SINGLE_IMAGE_EVENT_LENGTH
 from sqlalchemy import Engine, create_engine
 from sqlalchemy.orm import Session
 
@@ -218,10 +224,28 @@ def main(argv: list[str] | None = None) -> int:
             DAY_START,
         )
         return 1
+    # the same for the event settings
+    for name, here, dashboard in (
+        ("EVENT_GAP_SECONDS", settings.event_gap_seconds, EVENT_GAP),
+        (
+            "SINGLE_IMAGE_EVENT_LENGTH_SECONDS",
+            settings.single_image_event_length_seconds,
+            SINGLE_IMAGE_EVENT_LENGTH,
+        ),
+    ):
+        if timedelta(seconds=here) != dashboard:
+            logger.error(
+                "%s is %s here but %s in sentinel-rat-dashboard",
+                name,
+                here,
+                dashboard.total_seconds(),
+            )
+            return 1
     logger.info(
-        "Daily analysis in timezone %s, days start at %s",
+        "Daily analysis in timezone %s, days start at %s, events with gaps up to %s",
         tz,
         DAY_START.isoformat("minutes"),
+        EVENT_GAP,
     )
 
     if args.date is not None:

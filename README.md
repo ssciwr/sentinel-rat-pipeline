@@ -123,7 +123,13 @@ With `FORCE_DELETE_IMAGE_IN_DB=true`, the row is deleted instead, together with 
 
 ## Daily analysis
 
-`sentinel_rat_pipeline.daily_analysis` aggregates the stored detections per day, camera and species into the `daily_analysis_result` table, using `compute_daily_results` of [sentinel-rat-dashboard](https://github.com/ssciwr/sentinel-rat-dashboard) (see its README for the aggregation rules). It runs as its own service (`daily-analysis` in `sentinel-rat/docker-compose.yml`) with the pipeline image, so it doesn't depend on the watcher.
+`sentinel_rat_pipeline.daily_analysis` groups the stored detections of each day into **events** per camera, detection model and species, using `compute_daily_results` of [sentinel-rat-dashboard](https://github.com/ssciwr/sentinel-rat-dashboard) (see its README for the rules). An event is a run of images of a species with no gap longer than `EVENT_GAP_SECONDS` between two of them; events are cut at the end of the day. It writes three tables:
+
+* `analysis_day`: one row per camera and day that was analyzed, with the thresholds used and the number of analyzed images, also when the day has no events;
+* `event`: one row per event, with its start and end, `duration`, `image_count`, `taxonomy_count`, `max_n` (MaxN) and `avg_confidence`;
+* `daily_analysis_result`: one row per analysis day, detection model and species with events, with `event_count`, `total_event_duration` and the most active and most busy event.
+
+The daily analysis runs as its own service (`daily-analysis` in `sentinel-rat/docker-compose.yml`) with the pipeline image, so it doesn't depend on the watcher.
 
 ```bash
 # scheduler: aggregate every day at ANALYSIS_TIME, and once at startup
@@ -136,7 +142,7 @@ python -m sentinel_rat_pipeline.daily_analysis --date 2026-10-01 --recompute
 python -m sentinel_rat_pipeline.daily_analysis --recompute-all
 ```
 
-A day runs from `ANALYSIS_TIME` (default noon) on its date to `ANALYSIS_TIME` on the next date in `ANALYSIS_TZ`, so that a whole night falls into one day (see the example below). Each run aggregates every day that has ended and still has images not aggregated yet (`analyzed_at` is `NULL`): the day that ended last, days missed while the scheduler was not running, and days with images that arrived late (they are merged into the existing results). Corrections of already aggregated images are applied by the CRUD of corresponding tables in `sentinel-rat-dashboard` as soon as they are saved, so the scheduler doesn't have to look for them.
+A day runs from `ANALYSIS_TIME` (default noon) on its date to `ANALYSIS_TIME` on the next date in `ANALYSIS_TZ`, so that a whole night falls into one day (see the example below). Each run aggregates every day that has ended and still has images not aggregated yet (`analyzed_at` is `NULL`): the day that ended last, days missed while the scheduler was not running, and days with images that arrived late (they are merged into the stored events, and can extend or join them). Corrections of already aggregated images are applied by the CRUD of corresponding tables in `sentinel-rat-dashboard` as soon as they are saved, so the scheduler doesn't have to look for them.
 
 **Which day a run covers.** A day is named after the date it **starts** on, and each run aggregates the day that has just ended. With the defaults (`ANALYSIS_TIME=12:00`, `ANALYSIS_TZ=Europe/Berlin`):
 
@@ -150,17 +156,20 @@ So day `2026-12-10` is the night from Dec 10 into Dec 11, and its results appear
 * images captured at 2026-12-10 20:00, 2026-12-11 03:00 and 2026-12-11 11:59 all belong to day `2026-12-10` (the same night);
 * an image captured at 2026-12-11 12:00 belongs to day `2026-12-11`, aggregated at noon on Dec 12;
 * `--date 2026-12-10` and `compute_daily_results(session, date(2026, 12, 10))` rebuild that night;
-* its rows in `daily_analysis_result` have `start_time` 2026-12-10 12:00+01:00 (11:00 UTC) and `end_time` 2026-12-11 12:00+01:00; the table has no date column.
+* its rows in `analysis_day` have `start_time` 2026-12-10 12:00+01:00 (11:00 UTC); the day ends at the start of the next one, and the table has no date column. `event` and `daily_analysis_result` rows point to their `analysis_day`.
 * a day is 24 hours, except when the clocks change in Germany: the day the clocks go forward (e.g. `2026-03-28`, noon on Mar 28 to noon on Mar 29) is 23 hours, and the day they go back (e.g. `2026-10-24`) is 25 hours, so that every day still runs from noon to noon in local time.
 
-To see results with other thresholds, change `DET_CONF_THRESHOLD` or `CLAS_CONF_THRESHOLD`, restart the service so that it uses them for new days, and run `--recompute-all`. It rebuilds every camera and day that has ended, including images moved out of the watch folder. A camera and day with deleted images is skipped with a warning in `daily_analysis_warning` attribute of `DetectionCorrection` and `ClassificationCorrection` of `sentinel-rat-dashboard`, and keeps its results and thresholds; this doesn't count as a failure, so the exit code stays `0`.
+To see results with other thresholds or event settings, change `DET_CONF_THRESHOLD`, `CLAS_CONF_THRESHOLD`, `EVENT_GAP_SECONDS` or `SINGLE_IMAGE_EVENT_LENGTH_SECONDS`, restart the service so that it uses them for new days, and run `--recompute-all`. It rebuilds every camera and day that has ended, including images moved out of the watch folder. A camera and day with deleted images is skipped with a warning in `daily_analysis_warning` attribute of `DetectionCorrection` and `ClassificationCorrection` of `sentinel-rat-dashboard`, and keeps its events, results and thresholds; this doesn't count as a failure, so the exit code stays `0`.
 
 Settings (environment variables):
 
 * `DATABASE_URL`
 * `ANALYSIS_TZ`: timezone in which a day starts and ends (default `Europe/Berlin`); must match the dashboard's
-* `ANALYSIS_TIME`: local time of the daily run, which is also when an alaysis day starts and ends: each run aggregates the day (24 hours, 23 or 25 when the clocks change) before it (default `12:00`). Must match the dashboard's, which reads the same variable. Changing it moves the day boundaries, so results computed before no longer line up with new ones
+* `ANALYSIS_TIME`: local time of the daily run, which is also when an analysis day starts and ends: each run aggregates the day (24 hours, 23 or 25 when the clocks change) before it (default `12:00`). Must match the dashboard's, which reads the same variable. Changing it moves the day boundaries, so results computed before no longer line up with new ones
 * `DET_CONF_THRESHOLD`, `CLAS_CONF_THRESHOLD`: results of all detection and classification models below these confidence thresholds are left out (`0` to `1`, default `0`, which keeps all results); must match the values used in `sentinel-rat-dashboard`'s
+* `EVENT_GAP_SECONDS`: images of a species at most this many seconds apart belong to the same event (default `1800`, 30 minutes)
+* `SINGLE_IMAGE_EVENT_LENGTH_SECONDS`: duration of an event whose images were all taken at the same time, e.g. an event of one image (default `30`)
+* The dashboard reads the same `ANALYSIS_TIME`, `EVENT_GAP_SECONDS` and `SINGLE_IMAGE_EVENT_LENGTH_SECONDS` itself; the scheduler refuses to start if they differ from its own values. Changing the event settings needs `--recompute-all`, since events already stored keep the settings they were built with
 * `HEALTH_FILE`: see [Health file](#health-file)
 
 ## Health file
