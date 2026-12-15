@@ -20,6 +20,10 @@ class Settings(BaseSettings):
     ml_pipeline_url: str = Field(
         default="http://sentinel-rat-ml-pipeline:8000", alias="ML_PIPELINE_URL"
     )
+    # seconds to wait for the results of one request, i.e. of up to MAX_BATCH_SIZE
+    # images, which the ML service analyzes one after the other on the CPU; the first
+    # request also waits until the models are downloaded and loaded
+    ml_timeout_seconds: float = Field(default=1800.0, gt=0, alias="ML_TIMEOUT_SECONDS")
     # new images are collected for this many seconds, then analyzed as one batch
     batch_window_seconds: float = Field(default=60.0, alias="BATCH_WINDOW_SECONDS")
     # larger batches are split into chunks of at most this many images

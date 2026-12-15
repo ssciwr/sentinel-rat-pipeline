@@ -19,18 +19,29 @@ def run_analysis_remote(
 
     The ML service receives ``{"image_paths": [...]}`` and answers with
     ``{"results": [...]}``, one result per image carrying its ``image_path``.
+
+    Failed requests are repeated, except if the results don't arrive within
+    ``settings.ml_timeout_seconds``: the service may still be working on the request,
+    and analyzing the same images twice at the same time would slow it down further.
     """
 
     url = f"{settings.ml_pipeline_url.rstrip('/')}/api/v1/analyze"
     payload = {"image_paths": image_paths}
+    # the service accepts connections quickly, also while it is analyzing images
+    timeout = httpx.Timeout(settings.ml_timeout_seconds, connect=10.0)
     last_exc: Exception | None = None
     for attempt in range(1, retries + 1):
         try:
-            # a batch can take a while to analyze, so allow more than a single image
-            with httpx.Client(timeout=300.0) as client:
+            with httpx.Client(timeout=timeout) as client:
                 response = client.post(url, json=payload)
                 response.raise_for_status()
                 return response.json()["results"]
+        except httpx.ReadTimeout as exc:
+            raise RuntimeError(
+                f"No results from the ML service within {settings.ml_timeout_seconds}s "
+                f"for {len(image_paths)} image(s); increase ML_TIMEOUT_SECONDS or "
+                "decrease MAX_BATCH_SIZE"
+            ) from exc
         except Exception as exc:
             last_exc = exc
             logger.warning("ML service attempt %s/%s failed: %s", attempt, retries, exc)

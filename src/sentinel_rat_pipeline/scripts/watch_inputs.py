@@ -92,6 +92,10 @@ class ImageBatcher:
     The first image added to an empty batch opens a time window of
     ``window`` seconds; every image arriving within that window joins the
     batch, which is passed to ``on_batch`` once the window closes.
+
+    Batches are processed one at a time, since the ML service expects a single
+    client that sends one request at a time. Images arriving while a batch is
+    processed are collected and processed together after it.
     """
 
     def __init__(self, on_batch: Callable[[list[str]], None], window: float) -> None:
@@ -99,7 +103,8 @@ class ImageBatcher:
         self.window = window
         self._pending: list[str] = []
         self._timer: threading.Timer | None = None
-        self._lock = threading.Lock()
+        self._lock = threading.Lock()  # guards _pending and _timer
+        self._processing = threading.Lock()  # held while a batch is processed
 
     def add(self, src_path: str) -> None:
         with self._lock:
@@ -119,20 +124,24 @@ class ImageBatcher:
                 self._pending.remove(src_path)
 
     def flush(self) -> None:
-        """Process the pending batch now and close the current window."""
-        with self._lock:
-            if self._timer is not None:
-                self._timer.cancel()
-                self._timer = None
-            batch, self._pending = self._pending, []
+        """Process the pending batch and close the current window, after the batch
+        that is being processed, if any."""
+        with self._processing:
+            # take the batch only now, so that it has all images that arrived (and
+            # none that was removed) while waiting for the previous batch
+            with self._lock:
+                if self._timer is not None:
+                    self._timer.cancel()
+                    self._timer = None
+                batch, self._pending = self._pending, []
 
-        if not batch:
-            return
-        logger.info("batch: invoking callback for %s image(s)", len(batch))
-        try:
-            self.callback(batch)
-        except Exception as exc:
-            logger.exception("batch handler error for %s: %s", batch, exc)
+            if not batch:
+                return
+            logger.info("batch: invoking callback for %s image(s)", len(batch))
+            try:
+                self.callback(batch)
+            except Exception as exc:
+                logger.exception("batch handler error for %s: %s", batch, exc)
 
 
 class ImageCreatedHandler(FileSystemEventHandler):

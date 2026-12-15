@@ -71,9 +71,7 @@ class FakeObserver:
 
 @pytest.fixture
 def fake_observer(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> FakeObserver:
-    monkeypatch.setattr(
-        watch_inputs, "settings", Settings(watch_folder=str(tmp_path))
-    )
+    monkeypatch.setattr(watch_inputs, "settings", Settings(watch_folder=str(tmp_path)))
     observer = FakeObserver()
     monkeypatch.setattr(watch_inputs, "Observer", lambda: observer)
     return observer
@@ -178,7 +176,11 @@ def test_image_created_handler_filters_non_images(tmp_path: Path) -> None:
     handler = ImageCreatedHandler(received.append)
 
     # Non-image src_path is rejected immediately, no blocking
-    event = type("Event", (), {"is_directory": False, "src_path": str(tmp_path / "doc.txt"), "dest_path": ""})()  # type: ignore[arg-type]
+    event = type(
+        "Event",
+        (),
+        {"is_directory": False, "src_path": str(tmp_path / "doc.txt"), "dest_path": ""},
+    )()  # type: ignore[arg-type]
     handler.on_created(event)
     assert received == []
 
@@ -189,7 +191,9 @@ def test_image_created_handler_schedules_thread(tmp_path: Path) -> None:
     mock_callback = MagicMock()
     handler = ImageCreatedHandler(mock_callback)
 
-    event = type("Event", (), {"is_directory": False, "src_path": str(image), "dest_path": ""})()  # type: ignore[arg-type]
+    event = type(
+        "Event", (), {"is_directory": False, "src_path": str(image), "dest_path": ""}
+    )()  # type: ignore[arg-type]
     handler.on_created(event)
     # callback is invoked from a daemon thread once the file is stable
     _wait_until_called(mock_callback)
@@ -290,6 +294,33 @@ def test_batcher_opens_new_window_after_flush() -> None:
     batcher.add("b.jpg")
     _wait_until_called(mock_callback)
     mock_callback.assert_called_once_with(["b.jpg"])
+
+
+def test_batcher_processes_one_batch_at_a_time() -> None:
+    batches: list[list[str]] = []
+    started, finish = threading.Event(), threading.Event()
+
+    def slow_callback(batch: list[str]) -> None:
+        batches.append(batch)
+        started.set()
+        assert finish.wait(5)
+
+    batcher = ImageBatcher(slow_callback, window=0.05)
+    batcher.add("a.jpg")
+    assert started.wait(5)
+
+    # arrive in several windows while a.jpg is still being processed
+    batcher.add("b.jpg")
+    time.sleep(0.2)
+    batcher.add("c.jpg")
+    batcher.add("removed.jpg")
+    time.sleep(0.2)
+    batcher.discard("removed.jpg")
+    assert batches == [["a.jpg"]]
+
+    finish.set()
+    batcher.flush()  # returns after the waiting batch
+    assert batches == [["a.jpg"], ["b.jpg", "c.jpg"]]
 
 
 def test_batcher_discard_removes_pending_image() -> None:
@@ -437,9 +468,7 @@ def test_queue_backlog_waits_for_images_still_being_copied(
 ) -> None:
     image = tmp_path / "a.jpg"
     image.write_bytes(b"jpg")
-    monkeypatch.setattr(
-        watch_inputs, "_split_stable", lambda paths: ([], list(paths))
-    )
+    monkeypatch.setattr(watch_inputs, "_split_stable", lambda paths: ([], list(paths)))
     mock_callback = MagicMock()
     batcher = ImageBatcher(mock_callback, window=0.05)
 
@@ -585,9 +614,7 @@ def test_start_watch_processes_backlog_after_observer_started(
         MagicMock(), process_backlog=True, backlog_filter=backlog_filter
     )
 
-    mock_backlog.assert_called_once_with(
-        ANY, backlog_filter, str(tmp_path.resolve())
-    )
+    mock_backlog.assert_called_once_with(ANY, backlog_filter, str(tmp_path.resolve()))
     assert isinstance(mock_backlog.call_args.args[0], ImageBatcher)
 
 

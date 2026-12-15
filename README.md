@@ -33,7 +33,12 @@ uv run python -m sentinel_rat_pipeline.main
 Given `watched-images/CAM01/image_20260728T170840Z.jpg`:
 
 ### 1. Watch
-The images of each camera are stored in a sub-folder of the watch folder named after the camera (e.g. `watched-images/CAM01/`); deeper folders inside it are fine too. `watchdog` detects the new image, also when a whole folder of images is copied or moved in. The first new image opens a 1-minute window (configurable via `BATCH_WINDOW_SECONDS`); all images that arrive within that window are collected and processed together as one batch. Batches larger than `MAX_BATCH_SIZE` (default 50) are split into several requests.
+* The images of each camera are stored in a sub-folder of the watch folder named after the camera (e.g. `watched-images/CAM01/`); deeper folders inside it are fine too. 
+* `watchdog` detects the new image, also when a whole folder of images is copied or moved in. 
+* The first new image opens a 1-minute window (configurable via `BATCH_WINDOW_SECONDS`); all images that arrive within that window are collected and processed together as one batch. 
+* Batches larger than `MAX_BATCH_SIZE` (default 50) are split into several requests. 
+* Requests are sent one at a time; images that arrive while a batch is analyzed are processed together after it. 
+* The pipeline waits up to `ML_TIMEOUT_SECONDS` (default 1800) for the results of a request, and doesn't repeat it after that, since the ML service may still be working on it.
 
 Images already in the watch folder at startup are processed as well (in batches of at most `MAX_BATCH_SIZE`); set `PROCESS_BACKLOG=false` to skip them. The watcher starts before the folder is listed, so images added meanwhile are not missed; images already stored in the database are skipped, and images still being copied are processed once the copy has finished. Each image is processed only once, even if it is seen by both the backlog and the watcher.
 

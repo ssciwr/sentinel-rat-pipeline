@@ -2,6 +2,7 @@
 
 from unittest.mock import patch
 
+import httpx
 import pytest
 
 from sentinel_rat_pipeline.config import Settings
@@ -12,7 +13,7 @@ from sentinel_rat_pipeline.scripts.run_analysis import run_analysis_remote
 def ml_settings(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(
         "sentinel_rat_pipeline.scripts.run_analysis.settings",
-        Settings(ml_pipeline_url="http://ml-service/"),
+        Settings(ml_pipeline_url="http://ml-service/", ml_timeout_seconds=60),
     )
 
 
@@ -46,3 +47,15 @@ def test_run_analysis_remote_retries_then_fails() -> None:
             run_analysis_remote(["a.jpg"], retries=3)
 
     assert mock_post.call_count == 3
+
+
+def test_run_analysis_remote_does_not_repeat_a_request_after_a_timeout() -> None:
+    with patch("sentinel_rat_pipeline.scripts.run_analysis.httpx.Client") as MockClient:
+        mock_post = MockClient.return_value.__enter__.return_value.post
+        mock_post.side_effect = httpx.ReadTimeout("timed out")
+
+        with pytest.raises(RuntimeError, match="ML_TIMEOUT_SECONDS"):
+            run_analysis_remote(["a.jpg"])
+
+    mock_post.assert_called_once()
+    assert MockClient.call_args.kwargs["timeout"].read == 60
