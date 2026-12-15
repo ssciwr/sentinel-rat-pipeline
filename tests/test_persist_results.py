@@ -439,6 +439,58 @@ def test_persist_results_writes_all_tables(db_settings) -> None:
         assert session.scalar(select(func.count()).select_from(MLModel)) == 2
 
 
+def _result_with(*classifications: dict) -> dict:
+    detection = {**RESULT["detections"][0], "classifications": list(classifications)}
+    return {**RESULT, "detections": [detection]}
+
+
+def test_persist_results_stores_and_reuses_taxa_without_genus(db_settings) -> None:
+    # all ranks are sent, the unknown ones as None
+    unknown = dict.fromkeys(("kingdom", "phylum", "family", "genus", "species"))
+    ranks = {**unknown, "class_name": "mammalia", "order": "rodentia"}
+    rodent = {**ranks, "common_name": "rodent", "confidence": 0.7}
+    muridae = {**ranks, "family": "muridae", "common_name": None, "confidence": 0.2}
+    rat = {"genus": "Rattus", "species": "rattus", "confidence": 0.1}
+
+    for name in ("cam01/a.jpg", "cam01/b.jpg"):
+        persist_results(name, _result_with(rodent, muridae, rat), f"/data/{name}")
+
+    with Session(db_settings) as session:
+        taxa = session.scalars(select(Taxonomy)).all()
+        assert {(t.genus, t.family, t.common_name) for t in taxa} == {
+            (None, None, "rodent"),
+            (None, "muridae", None),
+            ("Rattus", None, None),
+        }
+        assert len(taxa) == 3
+        assert len(session.scalars(select(SpeciesClassification)).all()) == 6
+
+
+def test_persist_results_reuses_a_species_with_other_details(db_settings) -> None:
+    # add a species to DB
+    with Session(db_settings) as session, session.begin():
+        session.add(
+            Taxonomy(
+                family="Muridae",
+                genus="Rattus",
+                species="rattus",
+                common_name="Black rat (also roof rat / house rat)",
+                is_predator=False,
+            )
+        )
+
+    # same species and genus, but with other details
+    # should treat it as the same species, not create a new one
+    rat = {"genus": "Rattus", "species": "rattus", "common_name": "black rat"}
+
+    persist_results(
+        "cam01/a.jpg", _result_with({**rat, "confidence": 0.9}), "/data/cam01/a.jpg"
+    )
+
+    with Session(db_settings) as session:
+        assert session.scalars(select(Taxonomy)).one().is_predator is False
+
+
 def test_persist_results_no_detections(db_settings) -> None:
     image_id = persist_results(
         "cam01/empty.jpg", {"detections": []}, "/data/images/cam01/empty.jpg"
@@ -514,9 +566,7 @@ def test_persist_results_duplicate_camera_name_rolls_back(db_settings) -> None:
             )
 
         with Session(db_settings) as session:
-            assert (
-                session.scalar(select(func.count()).select_from(ImageCapture)) == 0
-            )
+            assert session.scalar(select(func.count()).select_from(ImageCapture)) == 0
     finally:
         # cameras are shared by all tests of this module
         with Session(db_settings) as session, session.begin():
@@ -621,9 +671,7 @@ def test_restore_missing_images(db_settings, monkeypatch: pytest.MonkeyPatch) ->
     assert restore_missing_images(["cam01/a.jpg", "cam01/c.jpg"]) == 1
     with Session(db_settings) as session:
         missing = session.scalars(
-            select(ImageCapture.image_path).where(
-                ImageCapture.file_status == "missing"
-            )
+            select(ImageCapture.image_path).where(ImageCapture.file_status == "missing")
         ).all()
     assert missing == ["cam01/b.jpg"]
 

@@ -187,17 +187,22 @@ def _get_or_create_ml_model(session: Session, model_info: dict, task: str) -> ML
 
 
 def _get_or_create_taxonomy(session: Session, classification: dict) -> Taxonomy:
-    genus = classification["genus"]
-    species = classification.get("species")
+    """Find the taxonomy of a classification, or create it.
+
+    With a genus, it is identified by genus and species, so a row with more or other
+    details (e.g. the ranks and common name of the seed data) is reused. Without one
+    (a taxon above genus level, e.g. "rodent"), all names are compared, since genus
+    and species don't tell such taxa apart.
+    """
+
+    fields = ("genus", "species") if classification.get("genus") else TAXONOMY_FIELDS
     taxonomy = session.scalars(
-        select(Taxonomy).where(
-            Taxonomy.genus == genus,
-            (
-                Taxonomy.species.is_(None)
-                if species is None
-                else Taxonomy.species == species
-            ),
+        select(Taxonomy)
+        .where(
+            # a comparison with None becomes IS NULL
+            *(getattr(Taxonomy, field) == classification.get(field) for field in fields)
         )
+        .order_by(Taxonomy.id)
     ).first()
     if taxonomy is None:
         taxonomy = Taxonomy(
