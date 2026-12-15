@@ -100,7 +100,7 @@ is stored as:
 | 1 | 1 | 1 | 2 | 0.87 |
 | 2 | 1 | 2 | 2 | 0.1 |
 
-`ml_model` and `taxonomy` — looked up by name/version/task and genus/species, and created only if missing, so they are shared across images. A taxon above genus level (e.g. `rodent`) is stored with an empty `genus` and looked up by all of its names.
+`ml_model` and `taxonomy` — looked up by name/version/task and genus/species (ignoring upper and lower case), and created only if missing, so they are shared across images. A taxon above genus level (e.g. `rodent`) is stored with an empty `genus` and looked up by all of its names.
 
 | id | name | version | task |
 |----|------|---------|------|

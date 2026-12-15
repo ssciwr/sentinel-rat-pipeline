@@ -466,8 +466,13 @@ def test_persist_results_stores_and_reuses_taxa_without_genus(db_settings) -> No
         assert len(session.scalars(select(SpeciesClassification)).all()) == 6
 
 
-def test_persist_results_reuses_a_species_with_other_details(db_settings) -> None:
-    # add a species to DB
+@pytest.mark.parametrize(
+    ("genus", "species"), [("Rattus", "rattus"), ("rattus", "rattus")]
+)
+def test_persist_results_reuses_seeded_species(
+    db_settings, genus: str, species: str
+) -> None:
+    # a species with more details than the model sends, like the seed data
     with Session(db_settings) as session, session.begin():
         session.add(
             Taxonomy(
@@ -481,7 +486,7 @@ def test_persist_results_reuses_a_species_with_other_details(db_settings) -> Non
 
     # same species and genus, but with other details
     # should treat it as the same species, not create a new one
-    rat = {"genus": "Rattus", "species": "rattus", "common_name": "black rat"}
+    rat = {"genus": genus, "species": species, "common_name": "black rat"}
 
     persist_results(
         "cam01/a.jpg", _result_with({**rat, "confidence": 0.9}), "/data/cam01/a.jpg"

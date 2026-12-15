@@ -43,7 +43,7 @@ from dashboard.db.data_model import (
     SpeciesClassification,
     Taxonomy,
 )
-from sqlalchemy import Engine, create_engine, select, update
+from sqlalchemy import Engine, create_engine, func, select, update
 from sqlalchemy.orm import Session
 
 from datetime import datetime, timezone
@@ -189,20 +189,26 @@ def _get_or_create_ml_model(session: Session, model_info: dict, task: str) -> ML
 def _get_or_create_taxonomy(session: Session, classification: dict) -> Taxonomy:
     """Find the taxonomy of a classification, or create it.
 
-    With a genus, it is identified by genus and species, so a row with more or other
-    details (e.g. the ranks and common name of the seed data) is reused. Without one
+    With a genus, it is identified by genus and species, ignoring upper and lower case,
+    so a row with more or other details (e.g. the seed data) is reused. Without one
     (a taxon above genus level, e.g. "rodent"), all names are compared, since genus
     and species don't tell such taxa apart.
     """
 
-    fields = ("genus", "species") if classification.get("genus") else TAXONOMY_FIELDS
+    genus, species = classification.get("genus"), classification.get("species")
+    if genus:
+        same_taxon = [
+            func.lower(Taxonomy.genus) == genus.lower(),
+            func.lower(Taxonomy.species) == (species.lower() if species else None),
+        ]
+    else:
+        same_taxon = [
+            # SQLAlchemy turns `column == None` into `column IS NULL`
+            getattr(Taxonomy, field) == classification.get(field)
+            for field in TAXONOMY_FIELDS
+        ]
     taxonomy = session.scalars(
-        select(Taxonomy)
-        .where(
-            # a comparison with None becomes IS NULL
-            *(getattr(Taxonomy, field) == classification.get(field) for field in fields)
-        )
-        .order_by(Taxonomy.id)
+        select(Taxonomy).where(*same_taxon).order_by(Taxonomy.id)
     ).first()
     if taxonomy is None:
         taxonomy = Taxonomy(
