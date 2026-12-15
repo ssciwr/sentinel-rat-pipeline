@@ -336,6 +336,144 @@ def test_batcher_discard_removes_pending_image() -> None:
     mock_callback.assert_called_once_with(["b.jpg"])
 
 
+def _images(folder: Path, *names: str) -> list[str]:
+    for name in names:
+        (folder / name).write_bytes(b"jpg")
+    return [str(folder / name) for name in names]
+
+
+def _wait_for_batches(batches: list[list[str]], count: int) -> None:
+    deadline = time.monotonic() + 5
+    while len(batches) < count and time.monotonic() < deadline:
+        time.sleep(0.01)
+
+
+def test_batcher_retries_failed_images_until_they_work(tmp_path: Path) -> None:
+    good, failing = _images(tmp_path, "good.jpg", "failing.jpg")
+    batches: list[list[str]] = []
+
+    def fails_twice(batch: list[str]) -> list[str]:
+        batches.append(batch)
+        return [failing] if len(batches) <= 2 else []
+
+    batcher = ImageBatcher(fails_twice, window=0.01, retry_delay=0.05)
+    batcher.add(good)
+    batcher.add(failing)
+    batcher.flush()
+
+    _wait_for_batches(batches, 3)
+    time.sleep(0.2)  # no further retry
+    assert batches == [[good, failing], [failing], [failing]]
+
+
+def test_batcher_gives_up_after_max_retries(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    (image,) = _images(tmp_path, "a.jpg")
+    batches: list[list[str]] = []
+
+    def always_fails(batch: list[str]) -> list[str]:
+        batches.append(batch)
+        return batch
+
+    batcher = ImageBatcher(always_fails, window=0.01, retry_delay=0.02)
+    batcher.add(image)
+
+    _wait_for_batches(batches, 6)
+    time.sleep(0.2)
+    assert len(batches) == 6  # the first try and 5 retries
+    assert f"giving up on {image} after 5 retries" in caplog.text
+    assert batcher._retries == {}
+
+
+def test_batcher_gives_up_if_the_filter_keeps_failing(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    (image,) = _images(tmp_path, "a.jpg")
+    retry_filter = MagicMock(side_effect=RuntimeError("database down"))
+    batcher = ImageBatcher(
+        lambda batch: batch,
+        window=0.01,
+        retry_delay=0.02,
+        retry_filter=retry_filter,
+        max_retries=2,
+    )
+    batcher.add(image)
+
+    deadline = time.monotonic() + 5
+    while "giving up" not in caplog.text and time.monotonic() < deadline:
+        time.sleep(0.01)
+    time.sleep(0.1)
+    assert retry_filter.call_count == 2
+    assert f"giving up on {image} after 2 retries" in caplog.text
+
+
+def test_batcher_counts_retries_anew_after_a_success(tmp_path: Path) -> None:
+    (image,) = _images(tmp_path, "a.jpg")
+    outcomes = iter([[image], [], [image], []])  # fails, works, fails, works
+    batches: list[list[str]] = []
+
+    def callback(batch: list[str]) -> list[str]:
+        batches.append(batch)
+        return next(outcomes)
+
+    batcher = ImageBatcher(callback, window=0.01, retry_delay=0.02, max_retries=1)
+    batcher.add(image)
+    _wait_for_batches(batches, 2)
+    batcher.add(image)
+    _wait_for_batches(batches, 4)
+
+    # image's retry count starts again from zero once it has succeeded
+    # so the count after 3rd batch fails is 1, not 2
+    # so the 4th batch can run and succeed, instead of being dropped
+    assert len(batches) == 4
+
+
+def test_batcher_does_not_retry_removed_or_stored_images(tmp_path: Path) -> None:
+    images = _images(tmp_path, "discarded.jpg", "gone.jpg", "stored.jpg", "left.jpg")
+    discarded, gone, stored, left = images
+    batches: list[list[str]] = []
+
+    def fails_once(batch: list[str]) -> list[str]:
+        batches.append(batch)
+        return batch if len(batches) == 1 else []
+
+    batcher = ImageBatcher(
+        fails_once,
+        window=0.01,
+        retry_delay=0.2,
+        retry_filter=lambda paths: [p for p in paths if p != stored],
+    )
+    for image in images:
+        batcher.add(image)
+    batcher.flush()
+    batcher.discard(discarded)
+    Path(gone).unlink()
+
+    _wait_for_batches(batches, 2)
+    assert batches == [images, [left]]
+
+
+def test_batcher_keeps_failed_images_while_the_filter_fails(tmp_path: Path) -> None:
+    (image,) = _images(tmp_path, "a.jpg")
+    batches: list[list[str]] = []
+
+    def fails_once(batch: list[str]) -> list[str]:
+        batches.append(batch)
+        return batch if len(batches) == 1 else []
+
+    retry_filter = MagicMock(side_effect=[RuntimeError("database down"), [image]])
+    batcher = ImageBatcher(
+        fails_once, window=0.01, retry_delay=0.05, retry_filter=retry_filter
+    )
+    batcher.add(image)
+    batcher.flush()
+
+    _wait_for_batches(batches, 2)
+    assert batches == [[image], [image]]
+    assert retry_filter.call_count == 2
+
+
 def test_batcher_flush_empty_does_not_call() -> None:
     mock_callback = MagicMock()
     ImageBatcher(mock_callback, window=60).flush()
@@ -425,20 +563,38 @@ def test_queue_backlog_applies_filter(tmp_path: Path) -> None:
     mock_callback.assert_called_once_with([str(tmp_path / "new.jpg")])
 
 
-def test_queue_backlog_skips_everything_if_filter_fails(tmp_path: Path) -> None:
-    (tmp_path / "a.jpg").write_bytes(b"jpg")
-    mock_callback = MagicMock()
-
-    def failing_filter(_: list[str]) -> list[str]:
-        raise ConnectionError("database down")
-
-    queue_backlog(
-        ImageBatcher(mock_callback, window=60),
-        backlog_filter=failing_filter,
-        watch_folder=str(tmp_path),
+def test_queue_backlog_is_tried_again_if_the_filter_fails(tmp_path: Path) -> None:
+    new, stored = _images(tmp_path, "new.jpg", "stored.jpg")
+    batches: list[list[str]] = []
+    # the database is available at the third try
+    backlog_filter = MagicMock(
+        side_effect=[ConnectionError("down"), ConnectionError("down"), [new]]
     )
+    batcher = ImageBatcher(batches.append, window=60, retry_delay=0.05)
 
-    mock_callback.assert_not_called()
+    queue_backlog(batcher, backlog_filter, str(tmp_path))
+    assert batches == []  # nothing is processed unchecked
+
+    _wait_for_batches(batches, 1)
+    time.sleep(0.2)
+    assert batches == [[new]]
+    assert backlog_filter.call_count == 3
+
+
+def test_queue_backlog_gives_up_after_max_retries(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    _images(tmp_path, "a.jpg")
+    callback = MagicMock()
+    backlog_filter = MagicMock(side_effect=ConnectionError("down"))
+    batcher = ImageBatcher(callback, window=60, retry_delay=0.02, max_retries=2)
+
+    queue_backlog(batcher, backlog_filter, str(tmp_path))
+
+    time.sleep(0.3)
+    assert backlog_filter.call_count == 3  # the first try and 2 retries
+    assert "giving up the backlog" in caplog.text
+    callback.assert_not_called()
 
 
 def test_queue_backlog_skips_images_claimed_by_watcher(tmp_path: Path) -> None:

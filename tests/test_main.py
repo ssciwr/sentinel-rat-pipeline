@@ -3,9 +3,11 @@
 from unittest.mock import MagicMock
 
 import pytest
+from sqlalchemy.exc import OperationalError
 
 from sentinel_rat_pipeline import main
 from sentinel_rat_pipeline.config import Settings
+from sentinel_rat_pipeline.scripts.run_analysis import ModelError
 
 
 @pytest.fixture
@@ -97,7 +99,7 @@ def test_on_new_images_splits_batch_larger_than_max_size(
     assert persist.call_count == 5
 
 
-def test_on_new_images_failed_chunk_does_not_stop_others(
+def test_on_new_images_returns_unfinished_images_when_the_service_is_down(
     mocks, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(
@@ -105,13 +107,50 @@ def test_on_new_images_failed_chunk_does_not_stop_others(
     )
     run_analysis, persist = mocks
     run_analysis.side_effect = [
+        [{"image_path": "a.jpg", "detections": []}],
         RuntimeError("ML service down"),
-        [{"image_path": "b.jpg", "detections": []}],
+    ]
+    images = [f"/data/images/{name}.jpg" for name in "abc"]
+
+    assert main.on_new_images(images) == images[1:]  # "retry" images
+
+    # a.jpg is stored, c.jpg is not sent anymore
+    assert [c.args[0] for c in persist.call_args_list] == ["a.jpg"]
+    assert run_analysis.call_count == 2
+
+
+def test_on_new_images_skips_only_the_image_a_model_fails_on(mocks) -> None:
+    run_analysis, persist = mocks
+
+    def analyze(paths: list[str]) -> list[dict]:
+        if "c.jpg" in paths:
+            raise ModelError("model failed")
+        return [{"image_path": p, "detections": []} for p in paths]
+
+    run_analysis.side_effect = analyze
+
+    assert main.on_new_images([f"/data/images/{n}.jpg" for n in "abcde"]) == []
+
+    stored = [c.args[0] for c in persist.call_args_list]
+    assert stored == ["a.jpg", "b.jpg", "d.jpg", "e.jpg"]
+
+
+def test_on_new_images_returns_images_not_stored_without_database(mocks) -> None:
+    run_analysis, persist = mocks
+    run_analysis.side_effect = lambda paths: [
+        {"image_path": p, "detections": []} for p in paths
+    ]
+    # only the first one can work later
+    persist.side_effect = [
+        OperationalError(
+            "INSERT", {}, Exception("connection refused")
+        ),  # waiting for the db
+        LookupError("unknown camera"),  # wrong camera
+        1,  # success
     ]
 
-    main.on_new_images(["/data/images/a.jpg", "/data/images/b.jpg"])
-
-    assert [c.args[0] for c in persist.call_args_list] == ["b.jpg"]
+    images = [f"/data/images/{name}.jpg" for name in "abc"]
+    assert main.on_new_images(images) == images[:1]
 
 
 @pytest.mark.parametrize("process_backlog", [True, False])
@@ -178,9 +217,7 @@ def test_to_host_relative_accepts_resolved_watch_folder(
 ) -> None:
     (tmp_path / "real").mkdir()
     (tmp_path / "link").symlink_to(tmp_path / "real")
-    monkeypatch.setattr(
-        main, "settings", Settings(watch_folder=str(tmp_path / "link"))
-    )
+    monkeypatch.setattr(main, "settings", Settings(watch_folder=str(tmp_path / "link")))
 
     assert main._to_host_relative(str(tmp_path / "link" / "a.jpg")) == "a.jpg"
     assert main._to_host_relative(str(tmp_path / "real" / "a.jpg")) == "a.jpg"

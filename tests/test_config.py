@@ -12,6 +12,8 @@ def test_batch_defaults() -> None:
     settings = Settings()
     assert settings.batch_window_seconds == 60.0
     assert settings.max_batch_size == 50
+    assert settings.retry_delay_seconds == 300
+    assert settings.max_retries == 5
     assert settings.process_backlog is True
     assert settings.force_delete_image_in_db is False
     assert settings.analysis_tz == "Europe/Berlin"

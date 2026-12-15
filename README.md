@@ -40,6 +40,12 @@ Given `watched-images/CAM01/image_20260728T170840Z.jpg`:
 * Requests are sent one at a time; images that arrive while a batch is analyzed are processed together after it. 
 * The pipeline waits up to `ML_TIMEOUT_SECONDS` (default 1800) for the results of a request, and doesn't repeat it after that, since the ML service may still be working on it.
 
+**Failed images are handled as follows:**
+* If the ML service is not available, can't load its models or is too slow, or if the database is not available, the images that are not stored yet are tried again after `RETRY_DELAY_SECONDS` (default 300), at most `MAX_RETRIES` times (default 5). An image that still fails is logged (`giving up on ...`) and skipped.
+* If a model fails on an image, the batch is split to find that image; it is skipped and logged, and the others are stored. 
+* Images that can't be read, or whose camera is not in the database, are skipped and logged. 
+* Skipped images are tried again at the next startup, like all images that are not in the database. If the database is not available at startup, this is tried again in the same way (`RETRY_DELAY_SECONDS`, `MAX_RETRIES`).
+
 Images already in the watch folder at startup are processed as well (in batches of at most `MAX_BATCH_SIZE`); set `PROCESS_BACKLOG=false` to skip them. The watcher starts before the folder is listed, so images added meanwhile are not missed; images already stored in the database are skipped, and images still being copied are processed once the copy has finished. Each image is processed only once, even if it is seen by both the backlog and the watcher.
 
 ### 2. Analyze

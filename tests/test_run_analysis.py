@@ -6,7 +6,10 @@ import httpx
 import pytest
 
 from sentinel_rat_pipeline.config import Settings
-from sentinel_rat_pipeline.scripts.run_analysis import run_analysis_remote
+from sentinel_rat_pipeline.scripts.run_analysis import (
+    ModelError,
+    run_analysis_remote,
+)
 
 
 @pytest.fixture(autouse=True)
@@ -59,3 +62,24 @@ def test_run_analysis_remote_does_not_repeat_a_request_after_a_timeout() -> None
 
     mock_post.assert_called_once()
     assert MockClient.call_args.kwargs["timeout"].read == 60
+
+
+@pytest.mark.parametrize(
+    ("status", "error", "requests"), [(500, ModelError, 1), (503, RuntimeError, 2)]
+)
+def test_run_analysis_remote_repeats_only_if_the_service_is_not_ready(
+    status: int, error: type[Exception], requests: int
+) -> None:
+    with (
+        patch("sentinel_rat_pipeline.scripts.run_analysis.httpx.Client") as MockClient,
+        patch("sentinel_rat_pipeline.scripts.run_analysis.time.sleep"),
+    ):
+        mock_post = MockClient.return_value.__enter__.return_value.post
+        mock_post.return_value = httpx.Response(
+            status, request=httpx.Request("POST", "http://ml-service")
+        )
+
+        with pytest.raises(error):
+            run_analysis_remote(["a.jpg"], retries=2)
+
+    assert mock_post.call_count == requests

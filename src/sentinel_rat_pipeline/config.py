@@ -28,6 +28,12 @@ class Settings(BaseSettings):
     batch_window_seconds: float = Field(default=60.0, alias="BATCH_WINDOW_SECONDS")
     # larger batches are split into chunks of at most this many images
     max_batch_size: int = Field(default=50, gt=0, alias="MAX_BATCH_SIZE")
+    # images whose analysis failed for a temporary reason, e.g. the ML service or the
+    # database was not available, are tried again after this many seconds
+    retry_delay_seconds: float = Field(default=300.0, gt=0, alias="RETRY_DELAY_SECONDS")
+    # an image that still fails after this many retries is logged and given up; it is
+    # tried again at the next startup
+    max_retries: int = Field(default=5, ge=0, alias="MAX_RETRIES")
     # analyze images already in the watch folder at startup
     process_backlog: bool = Field(default=True, alias="PROCESS_BACKLOG")
     # delete DB rows of removed images even if they were not analyzed yet

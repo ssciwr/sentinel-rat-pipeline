@@ -6,6 +6,8 @@ import logging
 
 from pathlib import Path
 
+from sqlalchemy.exc import InterfaceError, OperationalError
+
 from sentinel_rat_pipeline.config import settings
 from sentinel_rat_pipeline.scripts.persist_results import (
     delete_result,
@@ -13,14 +15,17 @@ from sentinel_rat_pipeline.scripts.persist_results import (
     persist_results,
     restore_missing_images,
 )
-from sentinel_rat_pipeline.scripts.run_analysis import run_analysis_remote
+from sentinel_rat_pipeline.scripts.run_analysis import (
+    ModelError,
+    run_analysis_remote,
+)
 from sentinel_rat_pipeline.scripts.watch_inputs import start_watch
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
 
-def on_new_images(image_paths: list[str]) -> None:
+def on_new_images(image_paths: list[str]) -> list[str]:
     """Analyze a batch of newly detected images and persist each result.
 
     Convert the container-internal paths to paths relative to the host's
@@ -28,6 +33,9 @@ def on_new_images(image_paths: list[str]) -> None:
     matches what an operator sees on the host filesystem. Batches larger than
     ``settings.max_batch_size`` are split and sent to the ML service in chunks.
     Images outside the watch folder are skipped.
+
+    Return the images to try again later: those not analyzed because the ML service
+    was not available, and those not stored because the database was not ready
     """
     # host-relative path -> container path, which is where the file is read
     file_paths = {
@@ -39,19 +47,39 @@ def on_new_images(image_paths: list[str]) -> None:
 
     logger.info("*** on_new_images callback entered: %s image(s) ***", len(host_paths))
     size = settings.max_batch_size
+    retry: list[str] = []
     for start in range(0, len(host_paths), size):
-        _analyze_and_persist(host_paths[start : start + size], file_paths)
+        try:
+            retry += _analyze_and_persist(host_paths[start : start + size], file_paths)
+        except Exception as exc:
+            # the next chunks would fail as well, or, after a timeout, reach the service
+            # while it is still working on this one
+            retry += host_paths[start:]
+            logger.error("Analysis failed, %s image(s) left: %s", len(retry), exc)
+            break
+    return [file_paths[host_path] for host_path in retry]
 
 
-def _analyze_and_persist(host_paths: list[str], file_paths: dict[str, str]) -> None:
-    """Send one chunk to the ML service and persist each of its results."""
+def _analyze_and_persist(
+    host_paths: list[str], file_paths: dict[str, str]
+) -> list[str]:
+    """Send one chunk to the ML service and persist each of its results. Return the
+    images that could not be stored because the database was not available."""
     try:
         results = run_analysis_remote(host_paths)
-        logger.info("Analysis results: %s", results)
-    except Exception as exc:
-        logger.error("Analysis failed for %s: %s", host_paths, exc)
-        return
+    except ModelError as exc:
+        if len(host_paths) == 1:
+            logger.error("Skipping %s: %s", host_paths[0], exc)
+            return []
+        # find the image the model fails on, so that the others are stored
+        logger.warning("%s, analyzing them in two halves", exc)
+        half = len(host_paths) // 2
+        return _analyze_and_persist(host_paths[:half], file_paths) + (
+            _analyze_and_persist(host_paths[half:], file_paths)
+        )
+    logger.info("Analysis results: %s", results)
 
+    retry = []
     results_by_path = {result.get("image_path"): result for result in results}
     for host_path in host_paths:
         result = results_by_path.get(host_path)
@@ -62,8 +90,12 @@ def _analyze_and_persist(host_paths: list[str], file_paths: dict[str, str]) -> N
         try:
             persist_results(host_path, result, file_path=file_paths[host_path])
             logger.info("Persisted result for %s", host_path)
+        except (OperationalError, InterfaceError) as exc:
+            logger.error("Database not available for %s: %s", host_path, exc)
+            retry.append(host_path)
         except Exception as exc:
             logger.error("Persistence failed for %s: %s", host_path, exc)
+    return retry
 
 
 def _host_path(image_path: str) -> str | None:

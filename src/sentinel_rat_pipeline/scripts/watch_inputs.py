@@ -7,7 +7,7 @@ import logging
 import threading
 import time
 from pathlib import Path
-from typing import Callable
+from typing import Callable, Iterable
 
 from watchdog.events import FileSystemEvent, FileSystemEventHandler
 from watchdog.observers import Observer
@@ -96,14 +96,37 @@ class ImageBatcher:
     Batches are processed one at a time, since the ML service expects a single
     client that sends one request at a time. Images arriving while a batch is
     processed are collected and processed together after it.
+
+    Retries:
+
+    1. ``on_batch`` processes a batch and returns the images that should be tried
+       again, e.g. because the ML service was down. Usually there are none.
+    2. After ``retry_delay`` seconds, these images are added to a batch again.
+       Images that were deleted or are already in the database (``retry_filter``)
+       are left out.
+    3. After ``max_retries`` retries, an image that still fails is logged and not
+       tried again.
     """
 
-    def __init__(self, on_batch: Callable[[list[str]], None], window: float) -> None:
+    def __init__(
+        self,
+        on_batch: Callable[[list[str]], list[str] | None],
+        window: float,
+        retry_delay: float = 300.0,
+        retry_filter: Callable[[list[str]], list[str]] | None = None,
+        max_retries: int = 5,
+    ) -> None:
         self.callback = on_batch
         self.window = window
+        self.retry_delay = retry_delay
+        self.retry_filter = retry_filter
+        self.max_retries = max_retries
+        self._retries: dict[str, int] = {}  # number of retries per failing image
+        self._retry: list[str] = []  # images waiting for the next retry
+        self._retry_timer: threading.Timer | None = None
         self._pending: list[str] = []
         self._timer: threading.Timer | None = None
-        self._lock = threading.Lock()  # guards _pending and _timer
+        self._lock = threading.Lock()  # guards the image lists and timers
         self._processing = threading.Lock()  # held while a batch is processed
 
     def add(self, src_path: str) -> None:
@@ -122,6 +145,66 @@ class ImageBatcher:
         with self._lock:
             if src_path in self._pending:
                 self._pending.remove(src_path)
+            if src_path in self._retry:
+                self._retry.remove(src_path)
+            self._retries.pop(src_path, None)
+
+    def _forget_retries(self, image_paths: Iterable[str]) -> None:
+        """Reset the number of retries of images that don't fail anymore."""
+        with self._lock:
+            for image_path in image_paths:
+                self._retries.pop(image_path, None)
+
+    def _retry_later(self, image_paths: list[str]) -> None:
+        """Add images again after the retry delay, except those that were already
+        tried again ``max_retries`` times."""
+        with self._lock:
+            # check image
+            for image_path in image_paths:
+                if image_path in self._retry:
+                    continue  # already waiting
+                retries = self._retries.pop(image_path, 0)  # retries so far, 0 if new
+                if retries >= self.max_retries:
+                    logger.error(
+                        "batch: giving up on %s after %s retries", image_path, retries
+                    )
+                    continue  # used up, not added again
+                self._retries[image_path] = retries + 1  # count this retry
+                self._retry.append(image_path)  # put it on the waiting list
+
+            # start the timer
+            if self._retry and self._retry_timer is None:
+                logger.warning(
+                    "batch: trying %s failed image(s) again in %ss",
+                    len(self._retry),
+                    self.retry_delay,
+                )
+                self._retry_timer = threading.Timer(
+                    self.retry_delay, self._add_failed_images
+                )
+                self._retry_timer.daemon = True
+                self._retry_timer.start()
+
+    def _add_failed_images(self) -> None:
+        """This function is called when the retry timer expires."""
+        with self._lock:
+            self._retry_timer = None  # clear the timer
+            failed, self._retry = self._retry, []  # copy and reset the list
+        # drop deleted images
+        image_paths = [p for p in failed if Path(p).is_file()]
+        if self.retry_filter is not None and image_paths:
+            try:
+                # drop images that are already in the db
+                image_paths = self.retry_filter(image_paths)
+            except Exception as exc:
+                # e.g. the database is not available: the results couldn't be stored
+                logger.error("batch: can't check the failed images: %s", exc)
+                self._retry_later(image_paths)
+                return
+        # forget the retries of dropped images
+        self._forget_retries(set(failed) - set(image_paths))
+        for image_path in image_paths:
+            self.add(image_path)  # add to a new batch
 
     def flush(self) -> None:
         """Process the pending batch and close the current window, after the batch
@@ -139,9 +222,12 @@ class ImageBatcher:
                 return
             logger.info("batch: invoking callback for %s image(s)", len(batch))
             try:
-                self.callback(batch)
+                failed = list(self.callback(batch) or [])
             except Exception as exc:
                 logger.exception("batch handler error for %s: %s", batch, exc)
+                failed = []
+            self._forget_retries(set(batch) - set(failed))
+            self._retry_later(failed)
 
 
 class ImageCreatedHandler(FileSystemEventHandler):
@@ -243,6 +329,7 @@ def queue_backlog(
     batcher: ImageBatcher,
     backlog_filter: Callable[[list[str]], list[str]] | None = None,
     watch_folder: str | None = None,
+    retries_left: int | None = None,
 ) -> None:
     """Process images that were already in the watch folder.
 
@@ -251,15 +338,35 @@ def queue_backlog(
     must not be processed again (e.g. already stored in the database).
     Backlog and watcher claim images through the same ``_SEEN`` registry, so
     an image seen by both is processed once.
+
+    If ``backlog_filter`` fails, e.g. because the database is still starting after a
+    reboot of the server, the backlog is tried again later, with the retry delay and
+    the number of retries of ``batcher`` (``retries_left`` is only set by these retries).
     """
 
+    if retries_left is None:
+        retries_left = batcher.max_retries
     image_paths = list_images(watch_folder)
     if backlog_filter is not None and image_paths:
         try:
             image_paths = backlog_filter(image_paths)
         except Exception as exc:
-            # better to skip the backlog than to store images twice
-            logger.error("backlog: filter failed, skipping backlog: %s", exc)
+            # don't process the images unchecked, some may be stored already
+            if retries_left == 0:
+                logger.error("backlog: filter failed, giving up the backlog: %s", exc)
+                return
+            logger.warning(
+                "backlog: filter failed, trying again in %ss: %s",
+                batcher.retry_delay,
+                exc,
+            )
+            timer = threading.Timer(
+                batcher.retry_delay,
+                queue_backlog,
+                args=(batcher, backlog_filter, watch_folder, retries_left - 1),
+            )
+            timer.daemon = True
+            timer.start()
             return
     if not image_paths:
         logger.info("backlog: no images to process")
@@ -283,7 +390,7 @@ def queue_backlog(
 
 
 def start_watch(
-    on_batch: Callable[[list[str]], None],
+    on_batch: Callable[[list[str]], list[str] | None],
     on_deleted: Callable[[str], None] | None = None,
     poll_interval: float = 1.0,
     batch_window: float | None = None,
@@ -294,7 +401,8 @@ def start_watch(
     collected over ``batch_window`` seconds (default from settings).
 
     With ``process_backlog``, images already in the folder are processed too,
-    after the observer has started (see ``queue_backlog``).
+    after the observer has started (see ``queue_backlog``). Images that ``on_batch``
+    returns are tried again later (see ``ImageBatcher``).
     """
 
     # not healthy until the observer runs, also after a restart of the container,
@@ -306,6 +414,9 @@ def start_watch(
     batcher = ImageBatcher(
         on_batch,
         settings.batch_window_seconds if batch_window is None else batch_window,
+        retry_delay=settings.retry_delay_seconds,
+        retry_filter=backlog_filter,
+        max_retries=settings.max_retries,
     )
     created_handler = ImageCreatedHandler(batcher.add)
     observer = Observer()
