@@ -2,10 +2,13 @@
 
 Groups the detections of the images of each past day into events, per camera,
 detection model and species, using ``compute_daily_results`` of the
-sentinel-rat-dashboard data model. It writes the ``analysis_day`` (one row per camera
-and day), ``event`` and ``daily_analysis_result`` (the events of a day summarized,
-per detection model and species) tables. Images of a species at most
-EVENT_GAP_SECONDS apart belong to the same event.
+sentinel-rat-dashboard data model.
+
+It writes the ``analysis_day`` (one row per camera ,
+``event`` and ``daily_analysis_result`` (the events of a day summarized,
+per detection model and species) tables.
+
+Images of a species at most EVENT_GAP_SECONDS apart belong to the same event.
 
 A day runs from ANALYSIS_TIME (by default noon) on its date to ANALYSIS_TIME on the
 next date (in ANALYSIS_TZ), so that a whole night falls into one day (see

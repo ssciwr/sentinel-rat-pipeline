@@ -142,7 +142,9 @@ python -m sentinel_rat_pipeline.daily_analysis --date 2026-10-01 --recompute
 python -m sentinel_rat_pipeline.daily_analysis --recompute-all
 ```
 
-A day runs from `ANALYSIS_TIME` (default noon) on its date to `ANALYSIS_TIME` on the next date in `ANALYSIS_TZ`, so that a whole night falls into one day (see the example below). Each run aggregates every day that has ended and still has images not aggregated yet (`analyzed_at` is `NULL`): the day that ended last, days missed while the scheduler was not running, and days with images that arrived late (they are merged into the stored events, and can extend or join them). Corrections of already aggregated images are applied by the CRUD of corresponding tables in `sentinel-rat-dashboard` as soon as they are saved, so the scheduler doesn't have to look for them.
+A day runs from `ANALYSIS_TIME` (default noon) on its date to `ANALYSIS_TIME` on the next date in `ANALYSIS_TZ`, so that a whole night falls into one day (see the example below). Each run aggregates every day that has ended and still has images not aggregated yet (`analyzed_at` is `NULL`): the day that ended last, days missed while the scheduler was not running, and days with images that arrived late (they are merged into the stored events, and can extend or join them).
+
+Corrections of already aggregated images are applied by the correction CRUDs in sentinel-rat-dashboard in the same transaction as the correction, so the scheduler doesn't have to look for them. If images of that camera and day were deleted, the correction is saved, but the daily results are not updated and a warning is returned.
 
 **Which day a run covers.** A day is named after the date it **starts** on, and each run aggregates the day that has just ended. With the defaults (`ANALYSIS_TIME=12:00`, `ANALYSIS_TZ=Europe/Berlin`):
 
