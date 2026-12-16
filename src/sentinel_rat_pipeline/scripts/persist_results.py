@@ -51,6 +51,7 @@ from datetime import datetime, timezone
 import exifread
 
 from sentinel_rat_pipeline.config import settings
+from sentinel_rat_pipeline.species import is_predator, without_blank
 
 logger = logging.getLogger(__name__)
 
@@ -193,6 +194,9 @@ def _get_or_create_taxonomy(session: Session, classification: dict) -> Taxonomy:
     so a row with more or other details (e.g. the seed data) is reused. Without one
     (a taxon above genus level, e.g. "rodent"), all names are compared, since genus
     and species don't tell such taxa apart.
+
+    `is_predator` is set for rodents and their predators (see species.py), also of an
+    existing row where it is empty; a value that is already set is kept.
     """
 
     genus, species = classification.get("genus"), classification.get("species")
@@ -215,6 +219,8 @@ def _get_or_create_taxonomy(session: Session, classification: dict) -> Taxonomy:
             **{field: classification.get(field) for field in TAXONOMY_FIELDS}
         )
         session.add(taxonomy)
+    if taxonomy.is_predator is None:
+        taxonomy.is_predator = is_predator(classification)
     return taxonomy
 
 
@@ -348,13 +354,16 @@ def persist_results(image_path: str, result: dict, file_path: str) -> int:
         )
         session.add(image_capture)
 
-        detections = result.get("detections", [])
+        detections = [
+            {**det, "classifications": without_blank(det.get("classifications", []))}
+            for det in result.get("detections", [])
+        ]
         det_model = clas_model = None
         if detections:
             det_model = _get_or_create_ml_model(
                 session, result["detection_model"], "detection"
             )
-        if any(det.get("classifications") for det in detections):
+        if any(det["classifications"] for det in detections):
             clas_model = _get_or_create_ml_model(
                 session, result["classification_model"], "classification"
             )
@@ -370,7 +379,7 @@ def persist_results(image_path: str, result: dict, file_path: str) -> int:
             # SQLAlchemy 2.0 doesn't cascade into the session via backrefs,
             # so setting image_capture= alone won't persist the detection
             session.add(object_detection)
-            for clas in det.get("classifications", []):
+            for clas in det["classifications"]:
                 object_detection.species_classifications.append(
                     SpeciesClassification(
                         taxonomy=_get_or_create_taxonomy(session, clas),
