@@ -496,6 +496,49 @@ def test_persist_results_reuses_seeded_species(
         assert session.scalars(select(Taxonomy)).one().is_predator is False
 
 
+def test_persist_results_sets_is_predator(db_settings) -> None:
+    # "rodent" is already stored without is_predator, the cat with another value
+    with Session(db_settings) as session, session.begin():
+        session.add(Taxonomy(order="rodentia", common_name="rodent"))
+        session.add(Taxonomy(family="felidae", genus="felis", is_predator=False))
+
+    persist_results(
+        "cam01/a.jpg",
+        _result_with(
+            {"order": "rodentia", "common_name": "rodent", "confidence": 0.4},
+            {"family": "felidae", "genus": "felis", "confidence": 0.3},
+            {"order": "strigiformes", "common_name": "owl", "confidence": 0.2},
+            {"class_name": "aves", "common_name": "bird", "confidence": 0.1},
+        ),
+        "/data/cam01/a.jpg",
+    )
+
+    with Session(db_settings) as session:
+        taxa = session.scalars(select(Taxonomy)).all()
+        assert {t.common_name or t.genus: t.is_predator for t in taxa} == {
+            "rodent": False,
+            "felis": False,
+            "owl": True,
+            "bird": None,
+        }
+
+
+def test_persist_results_stores_blank_detection_without_species(db_settings) -> None:
+    image_id = persist_results(
+        "cam01/a.jpg",
+        _result_with(
+            {"common_name": "blank", "confidence": 0.98},
+            {"order": "rodentia", "common_name": "rodent", "confidence": 0.01},
+        ),
+        "/data/cam01/a.jpg",
+    )
+
+    with Session(db_settings) as session:
+        assert len(session.get(ImageCapture, image_id).object_detections) == 1
+        assert session.scalars(select(SpeciesClassification)).all() == []
+        assert session.scalars(select(Taxonomy)).all() == []
+
+
 def test_persist_results_no_detections(db_settings) -> None:
     image_id = persist_results(
         "cam01/empty.jpg", {"detections": []}, "/data/images/cam01/empty.jpg"

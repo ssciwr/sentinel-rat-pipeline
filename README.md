@@ -113,6 +113,11 @@ is stored as:
 
 `ml_model` and `taxonomy` — looked up by name/version/task and genus/species (ignoring upper and lower case), and created only if missing, so they are shared across images. A taxon above genus level (e.g. `rodent`) is stored with an empty `genus` and looked up by all of its names.
 
+> [!NOTE]
+> * For now, `is_predator` of `taxonomy` is set to `false` for rodents and to `true` for snakes, owls, peafowl and cats (see `species.py`). It stays empty (not assessed) for all others, and a value that is already set is kept.
+>
+> * `blank` is the class of SpeciesNet for "no animal here" and is not stored as a species. If it is the most confident candidate, the detection is stored without any species, so it doesn't count in the daily analysis.
+
 | id | name | version | task |
 |----|------|---------|------|
 | 1 | megadetector | v5a | detection |
