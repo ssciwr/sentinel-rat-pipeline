@@ -12,10 +12,12 @@ def test_batch_defaults() -> None:
     settings = Settings()
     assert settings.batch_window_seconds == 60.0
     assert settings.max_batch_size == 50
+    assert settings.retry_delay_seconds == 300
+    assert settings.max_retries == 5
     assert settings.process_backlog is True
     assert settings.force_delete_image_in_db is False
-    assert settings.analysis_tz == "Asia/Colombo"
-    assert settings.analysis_time == time(0, 0)
+    assert settings.analysis_tz == "Europe/Berlin"
+    assert settings.analysis_time == time(12, 0)
     assert settings.det_conf_threshold == 0.0
     assert settings.clas_conf_threshold == 0.0
 
@@ -38,15 +40,46 @@ def test_batch_settings_from_env(monkeypatch: pytest.MonkeyPatch) -> None:
 
 def test_analysis_defaults() -> None:
     settings = Settings()
-    assert settings.analysis_tz == "Asia/Colombo"
-    assert settings.analysis_time == time(0, 0)
+    assert settings.analysis_tz == "Europe/Berlin"
+    assert settings.analysis_time == time(12, 0)
+    assert settings.event_gap_seconds == 1800
+    assert settings.single_image_event_length_seconds == 30
+
+
+def test_event_settings_from_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("EVENT_GAP_SECONDS", "600")
+    monkeypatch.setenv("SINGLE_IMAGE_EVENT_LENGTH_SECONDS", "0")
+    settings = Settings()
+    assert settings.event_gap_seconds == 600
+    assert settings.single_image_event_length_seconds == 0
+
+
+@pytest.mark.parametrize(
+    "name", ["EVENT_GAP_SECONDS", "SINGLE_IMAGE_EVENT_LENGTH_SECONDS"]
+)
+@pytest.mark.parametrize("value", ["soon", "-1"])
+def test_event_settings_must_be_seconds_of_zero_or_more(
+    monkeypatch: pytest.MonkeyPatch, name: str, value: str
+) -> None:
+    monkeypatch.setenv(name, value)
+    with pytest.raises(ValidationError):
+        Settings()
+
+
+@pytest.mark.parametrize("value", ["noon", "25:00", "12:00+05:30"])
+def test_analysis_time_must_be_a_local_time(
+    monkeypatch: pytest.MonkeyPatch, value: str
+) -> None:
+    monkeypatch.setenv("ANALYSIS_TIME", value)
+    with pytest.raises(ValidationError):
+        Settings()
 
 
 def test_analysis_settings_from_env(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("ANALYSIS_TZ", "Europe/Berlin")
+    monkeypatch.setenv("ANALYSIS_TZ", "Asia/Colombo")
     monkeypatch.setenv("ANALYSIS_TIME", "00:30")
     settings = Settings()
-    assert settings.analysis_tz == "Europe/Berlin"
+    assert settings.analysis_tz == "Asia/Colombo"
     assert settings.analysis_time == time(0, 30)
 
 
