@@ -574,7 +574,7 @@ wheels = [
 [[package]]
 name = "sentinel-rat-dashboard"
 version = "0.1.0"
-source = { git = "https://github.com/ssciwr/sentinel-rat-dashboard.git?rev=main#a838228178eb49c0674281e282e9947528a64e1b" }
+source = { git = "https://github.com/ssciwr/sentinel-rat-dashboard.git?rev=main#4411b86be8f22b1948ab3f5631377024c9809016" }
 dependencies = [
     { name = "geoalchemy2" },
     { name = "sqlalchemy" },
