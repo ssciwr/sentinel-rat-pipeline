@@ -21,7 +21,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path, PurePosixPath
 
-from dashboard.db.analysis_result import day_of
+from dashboard.db.analysis_result import DAY_START, day_of
 from dashboard.db.data_model import ImageCapture
 from dashboard.db.image import image_crud
 from sqlalchemy import Engine, select
@@ -77,6 +77,45 @@ def days_to_move(
             image_ids.keys() - waiting
         )  # only whole days are considered
     ]
+
+
+def setup_errors() -> list[str]:
+    """Return why the service must not move any images with the current settings; empty
+    if the setup is fine."""
+
+    errors = []
+    # days_to_move uses the value of the dashboard, which reads ANALYSIS_TIME itself
+    if settings.analysis_time != DAY_START:
+        errors.append(
+            f"ANALYSIS_TIME is {settings.analysis_time} here but {DAY_START} in "
+            "sentinel-rat-dashboard"
+        )
+
+    watch, processed = Path(settings.watch_folder), Path(settings.processed_folder)
+    missing = [
+        f"The {name} folder does not exist or is not a directory: {folder}"
+        for name, folder in (("watch", watch), ("processed", processed))
+        if not folder.is_dir()
+    ]
+    if missing:
+        return errors + missing
+    if _contains(watch, processed) or _contains(processed, watch):
+        # the watcher would analyze the moved images again, as new images
+        errors.append(
+            f"The watch folder {watch} and the processed folder {processed} must not "
+            "be the same or inside each other, also not on the host"
+        )
+    return errors
+
+
+def _contains(folder: Path, other: Path) -> bool:
+    """Whether ``other`` is ``folder`` or one of its sub-folders.
+
+    Compares the folders on disk instead of their paths: in the container, both are
+    separate mounts, whose paths don't show that one is inside the other on the host.
+    """
+
+    return any(os.path.samefile(path, other) for path, _, _ in os.walk(folder))
 
 
 def run_move(engine: Engine, tz: str, now: datetime | None = None) -> bool:

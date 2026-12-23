@@ -2,7 +2,7 @@
 
 import os
 from collections.abc import Iterator
-from datetime import UTC, date, datetime, timedelta
+from datetime import UTC, date, datetime, time, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
@@ -19,6 +19,7 @@ from sentinel_rat_pipeline.move_images import (
     days_to_move,
     move_image,
     run_move,
+    setup_errors,
 )
 
 TZ = "Europe/Berlin"
@@ -386,3 +387,69 @@ def test_run_move_stops_if_the_database_fails_during_the_run(
 
     assert run_move(engine, TZ, now=NOW) is False
     assert calls == ids[:1]
+
+
+def _use_folders(
+    monkeypatch: pytest.MonkeyPatch, watch: Path, processed: Path, **kwargs
+) -> None:
+    monkeypatch.setattr(
+        move_images,
+        "settings",
+        Settings(watch_folder=str(watch), processed_folder=str(processed), **kwargs),
+    )
+
+
+def test_setup_errors_accepts_separate_folders(folders) -> None:
+    watch, processed = folders
+    (watch / "cam01").mkdir()
+    (processed / "cam01").mkdir()
+
+    assert setup_errors() == []
+
+
+@pytest.mark.parametrize("missing", ["watch", "processed"])
+def test_setup_errors_reports_a_missing_folder(folders, missing: str) -> None:
+    folder = dict(zip(("watch", "processed"), folders, strict=True))[missing]
+    folder.rmdir()
+
+    assert setup_errors() == [
+        f"The {missing} folder does not exist or is not a directory: {folder}"
+    ]
+    # it is not created: the images would end up in the container, not on the host
+    assert not folder.exists()
+
+
+@pytest.mark.parametrize(
+    ("watch", "processed"),
+    [("a", "a"), ("a", "a/processed"), ("a", "a/b/processed"), ("a/watch", "a")],
+)
+def test_setup_errors_rejects_nested_folders(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, watch: str, processed: str
+) -> None:
+    for path in (watch, processed):
+        (tmp_path / path).mkdir(parents=True, exist_ok=True)
+    _use_folders(monkeypatch, tmp_path / watch, tmp_path / processed)
+
+    (error,) = setup_errors()
+    assert "inside each other" in error
+
+
+def test_setup_errors_finds_nested_folders_with_unrelated_paths(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # like two Docker mounts: the path of the processed folder hides where it is
+    (tmp_path / "watch/processed").mkdir(parents=True)
+    (tmp_path / "mount").symlink_to(tmp_path / "watch/processed")
+    _use_folders(monkeypatch, tmp_path / "watch", tmp_path / "mount")
+
+    (error,) = setup_errors()
+    assert "inside each other" in error
+
+
+def test_setup_errors_reports_another_analysis_time(
+    folders, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _use_folders(monkeypatch, *folders, analysis_time=time(6, 0))
+
+    (error,) = setup_errors()
+    assert "ANALYSIS_TIME is 06:00:00 here but 12:00:00" in error
