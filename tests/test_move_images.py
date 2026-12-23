@@ -1,9 +1,14 @@
 """Tests for moving analyzed images to the processed folder."""
 
 import os
+import runpy
+import signal
+import sys
+import threading
 from collections.abc import Iterator
 from datetime import UTC, date, datetime, time, timedelta
 from pathlib import Path
+from unittest.mock import MagicMock
 from zoneinfo import ZoneInfo
 
 import pytest
@@ -12,13 +17,16 @@ from sqlalchemy import Engine, create_engine, delete
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session
 
-from sentinel_rat_pipeline import move_images
+from sentinel_rat_pipeline import config, health, move_images
 from sentinel_rat_pipeline.config import Settings
 from sentinel_rat_pipeline.move_images import (
     DayToMove,
     days_to_move,
+    main,
     move_image,
+    next_monthly_run,
     run_move,
+    run_scheduler,
     setup_errors,
 )
 
@@ -453,3 +461,183 @@ def test_setup_errors_reports_another_analysis_time(
 
     (error,) = setup_errors()
     assert "ANALYSIS_TIME is 06:00:00 here but 12:00:00" in error
+
+
+def _berlin(*args: int) -> datetime:
+    return datetime(*args, tzinfo=ZoneInfo(TZ))
+
+
+@pytest.mark.parametrize(
+    ("now", "expected"),
+    [
+        # later this month, later this day, exactly now, next month, next year
+        (_berlin(2026, 11, 1, 9), _berlin(2026, 11, 15, 13)),
+        (_berlin(2026, 11, 15, 12, 59), _berlin(2026, 11, 15, 13)),
+        (_berlin(2026, 11, 15, 13), _berlin(2026, 12, 15, 13)),
+        (_berlin(2027, 1, 31, 9), _berlin(2027, 2, 15, 13)),
+        (_berlin(2026, 12, 23, 9), _berlin(2027, 1, 15, 13)),
+    ],
+)
+def test_next_monthly_run(now: datetime, expected: datetime) -> None:
+    assert next_monthly_run(now, 15, time(13, 0)) == expected
+
+
+class _Clock:
+    """Clock and stop event: waiting only advances the clock, until `end`."""
+
+    def __init__(self, now: datetime, end: datetime) -> None:
+        self.now, self.end = now, end
+
+    def wait(self, timeout: float) -> bool:
+        self.now += timedelta(seconds=timeout)
+        return self.now >= self.end
+
+
+def _run_scheduler(
+    monkeypatch: pytest.MonkeyPatch, start: datetime, end: datetime, results: list[bool]
+) -> list[tuple[datetime, bool]]:
+    """Run the scheduler from start to end. Return the time of each run, and whether
+    the service was healthy before it."""
+
+    # in UTC, so that waiting takes real time when the clocks change
+    clock = _Clock(start.astimezone(UTC), end.astimezone(UTC))
+
+    class FakeDatetime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return clock.now.astimezone(tz)
+
+    monkeypatch.setattr(move_images, "datetime", FakeDatetime)
+    healthy: list[bool] = []
+    monkeypatch.setattr(move_images, "report_healthy", healthy.append)
+    runs = []
+
+    def fake_run_move(engine, tz) -> bool:
+        runs.append((clock.now.astimezone(ZoneInfo(TZ)), healthy[-1]))
+        return results.pop(0)
+
+    monkeypatch.setattr(move_images, "run_move", fake_run_move)
+    run_scheduler(MagicMock(), TZ, 15, time(13, 0), clock)
+    assert healthy[-1] is False  # stopped
+    return runs
+
+
+def test_run_scheduler_runs_monthly_also_when_the_clocks_change(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # the clocks change on 28 March 2027; nothing runs at the start
+    runs = _run_scheduler(
+        monkeypatch, _berlin(2027, 2, 20, 9), _berlin(2027, 5, 1), [True, True]
+    )
+
+    assert runs == [
+        (_berlin(2027, 3, 15, 13), True),
+        (_berlin(2027, 4, 15, 13), True),
+    ]
+
+
+def test_run_scheduler_tries_a_failed_run_again_two_weeks_later(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    runs = _run_scheduler(
+        monkeypatch,
+        _berlin(2026, 11, 1),
+        _berlin(2027, 1, 20),
+        [False, False, False, True, True],  # whether each run succeeded
+    )
+
+    assert runs == [
+        (_berlin(2026, 11, 15, 13), True),  # healthy status before the run
+        (_berlin(2026, 11, 29, 13), False),
+        (_berlin(2026, 12, 13, 13), False),
+        # the monthly run comes before the next retry
+        (_berlin(2026, 12, 15, 13), False),
+        (_berlin(2027, 1, 15, 13), True),
+    ]
+    assert "trying again at 2026-11-29T13:00:00+01:00" in caplog.text
+
+
+def test_main_once_moves_the_images_that_are_due(
+    engine, folders, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    watch, processed = folders
+    url = engine.url.render_as_string(hide_password=False)
+    _use_folders(monkeypatch, watch, processed, database_url=url)
+    now = datetime.now(UTC)
+    with Session(engine) as session, session.begin():
+        cam = _add_camera(session, "cam01")
+        for name, days in (("due", 46), ("recent", 44)):
+            _write(watch, f"cam01/{name}.jpg")
+            moment = now - timedelta(days=days)
+            _add_image(session, cam, f"cam01/{name}.jpg", moment, moment)
+
+    assert main(["--once"]) == 0
+    assert _files(processed) == ["cam01/due.jpg"]
+    assert _files(watch) == ["cam01/recent.jpg"]
+
+
+def test_main_once_returns_1_if_the_run_failed(
+    folders, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _use_folders(monkeypatch, *folders, database_url="postgresql+psycopg://db/x")
+    monkeypatch.setattr(move_images, "run_move", lambda *args: False)
+
+    assert main(["--once"]) == 1
+
+
+def test_main_does_not_start_with_setup_errors(
+    folders,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    watch, _ = folders
+    _use_folders(monkeypatch, watch, watch, database_url="postgresql+psycopg://db/x")
+    health_file = tmp_path / "healthy"
+    health_file.touch()  # from before a restart of the container
+    monkeypatch.setattr(health, "settings", Settings(health_file=health_file))
+    scheduler = MagicMock()
+    monkeypatch.setattr(move_images, "run_scheduler", scheduler)
+
+    assert main([]) == 1
+
+    scheduler.assert_not_called()
+    assert not health_file.exists()
+    assert "inside each other" in caplog.text
+
+
+def test_main_runs_the_scheduler_until_sigterm(
+    folders, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _use_folders(
+        monkeypatch,
+        *folders,
+        database_url="postgresql+psycopg://db/x",
+        move_images_day=3,
+        move_images_time=time(4, 0),
+    )
+    scheduler, signal_mock = MagicMock(), MagicMock()
+    monkeypatch.setattr(move_images, "run_scheduler", scheduler)
+    monkeypatch.setattr(move_images.signal, "signal", signal_mock)
+
+    assert main([]) == 0
+
+    _, tz, day, at, stop = scheduler.call_args.args
+    assert (tz, day, at) == (TZ, 3, time(4, 0))
+    assert isinstance(stop, threading.Event)
+    signum, handler = signal_mock.call_args.args
+    assert signum == signal.SIGTERM
+    handler(signum, None)
+    assert stop.is_set()
+
+
+def test_module_exits_with_the_code_of_main(monkeypatch: pytest.MonkeyPatch) -> None:
+    # run as `python -m`, without DATABASE_URL, so main returns 1 before any work
+    monkeypatch.setattr(config, "settings", Settings(database_url=""))
+    monkeypatch.setattr(sys, "argv", ["move_images", "--once"])
+    monkeypatch.delitem(sys.modules, move_images.__name__)
+
+    with pytest.raises(SystemExit) as exit_info:
+        runpy.run_module(move_images.__name__, run_name="__main__")
+
+    assert exit_info.value.code == 1

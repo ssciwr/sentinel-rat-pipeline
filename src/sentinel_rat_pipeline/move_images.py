@@ -8,31 +8,54 @@ KEEP_ANALYZED_DAYS ago. Until then, they stay in the watch folder.
 
 The processed folder has the same structure as the watch folder, e.g.
 ``<watch folder>/hd-zoo-01/x.jpg`` is moved to ``<processed folder>/hd-zoo-01/x.jpg``.
+
+Run the scheduler, which moves the images every month on MOVE_IMAGES_DAY at
+MOVE_IMAGES_TIME (in ANALYSIS_TZ)::
+
+    python -m sentinel_rat_pipeline.move_images
+
+Or move the images that are due now, and exit::
+
+    python -m sentinel_rat_pipeline.move_images --once
 """
 
 from __future__ import annotations
 
+import argparse
 import filecmp
 import logging
 import os
 import shutil
+import signal
+import sys
+import threading
 from collections import defaultdict
 from dataclasses import dataclass, field
-from datetime import UTC, date, datetime, timedelta
+from datetime import UTC, date, datetime, time, timedelta
 from pathlib import Path, PurePosixPath
+from zoneinfo import ZoneInfo
 
 from dashboard.db.analysis_result import DAY_START, day_of
 from dashboard.db.data_model import ImageCapture
 from dashboard.db.image import image_crud
-from sqlalchemy import Engine, select
+from sqlalchemy import Engine, create_engine, select
 from sqlalchemy.exc import InterfaceError, OperationalError
 from sqlalchemy.orm import Session
 
 from sentinel_rat_pipeline.config import settings
+from sentinel_rat_pipeline.health import report_healthy
 from sentinel_rat_pipeline.scripts.persist_results import LOOKUP_CHUNK_SIZE
 from sentinel_rat_pipeline.scripts.watch_inputs import list_images
 
+logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
+
+# longest time to wait at once, in seconds: the time left until the next run is then
+# checked again, so that a change of the system clock doesn't shift a run weeks ahead
+MAX_WAIT = 3600.0
+
+# a failed run is tried again after this time
+RETRY_AFTER = timedelta(weeks=2)
 
 
 @dataclass
@@ -316,3 +339,99 @@ def _sync(path: Path) -> None:
         os.fsync(fd)
     finally:
         os.close(fd)
+
+
+def next_monthly_run(now: datetime, day: int, at: time) -> datetime:
+    """Return the first time `at` on `day` of a month after `now`, in the timezone of
+    `now`. `day` is at most 28, so it exists in every month."""
+
+    run = datetime.combine(now.date().replace(day=day), at, tzinfo=now.tzinfo)
+    if run <= now:
+        next_month = now.date().replace(day=1) + timedelta(days=32)
+        run = datetime.combine(next_month.replace(day=day), at, tzinfo=now.tzinfo)
+    return run
+
+
+def run_scheduler(
+    engine: Engine, tz: str, day: int, at: time, stop: threading.Event | None = None
+) -> None:
+    """Move the images every month on `day` at `at` (in tz) until `stop` is set.
+
+    Nothing is moved at startup, so that images only leave the watch folder at the
+    configured time. A failed run is logged and tried again two weeks later at `at`, or
+    at the next monthly run if that comes first.
+    """
+
+    stop = stop or threading.Event()
+    zone = ZoneInfo(tz)
+    # healthy until a run fails, so a failed run shows up in `docker ps`
+    report_healthy(True)
+    run = next_monthly_run(datetime.now(zone), day, at)
+    while True:
+        logger.info("Next run to move images at %s", run.isoformat())
+        # compare timestamps, see run_scheduler of daily_analysis.py
+        while (left := run.timestamp() - datetime.now(zone).timestamp()) > 0:
+            if stop.wait(min(left, MAX_WAIT)):
+                logger.info("Move scheduler stopped")
+                report_healthy(False)
+                return
+        ok = run_move(engine, tz)
+        report_healthy(ok)
+        last_run, run = run, next_monthly_run(datetime.now(zone), day, at)
+        if not ok:
+            retry = datetime.combine(last_run.date() + RETRY_AFTER, at, tzinfo=zone)
+            run = min(run, retry)
+            logger.error(
+                "Moving the images failed, trying again at %s", run.isoformat()
+            )
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        prog="python -m sentinel_rat_pipeline.move_images",
+        description=(
+            "Move analyzed images from the watch folder to the processed folder. "
+            "Without options, run the scheduler, which moves them every month."
+        ),
+    )
+    parser.add_argument(
+        "--once",
+        action="store_true",
+        help="move the images that are due now (see KEEP_ANALYZED_DAYS), then exit",
+    )
+    args = parser.parse_args(argv)
+
+    # not healthy until the setup is checked, also after a restart of the container,
+    # which keeps the health file of the previous run
+    if not args.once:
+        report_healthy(False)
+    if not settings.database_url:
+        logger.error("DATABASE_URL is not set")
+        return 1
+    errors = setup_errors()
+    for error in errors:
+        logger.error(error)
+    if errors:
+        return 1
+
+    # pre-ping replaces pooled connections that died between the runs
+    engine = create_engine(settings.database_url, pool_pre_ping=True)
+    tz = settings.analysis_tz
+    logger.info(
+        "Moving images from %s to %s, %s days after they were analyzed",
+        settings.watch_folder,
+        settings.processed_folder,
+        settings.keep_analyzed_days,
+    )
+    if args.once:
+        return 0 if run_move(engine, tz) else 1
+
+    # stop cleanly on `docker stop`
+    stop = threading.Event()
+    signal.signal(signal.SIGTERM, lambda *_: stop.set())
+    run_scheduler(engine, tz, settings.move_images_day, settings.move_images_time, stop)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
