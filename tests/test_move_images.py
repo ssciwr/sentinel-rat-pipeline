@@ -169,6 +169,34 @@ def test_move_image_keeps_the_folder_structure(engine, folders, path: str) -> No
         assert image.image_path == path
 
 
+def test_move_image_works_if_the_owner_cannot_be_changed(
+    engine, folders, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    watch, processed = folders
+    owner = _write(watch, "cam01/a.jpg").stat()
+    with Session(engine) as session, session.begin():
+        image_id = _add_image(session, _add_camera(session, "cam01"), "cam01/a.jpg")
+    changed = []
+
+    def not_permitted(path: Path, uid: int, gid: int) -> None:
+        changed.append((path, uid, gid))
+        raise PermissionError("Operation not permitted")
+
+    monkeypatch.setattr(move_images.os, "chown", not_permitted)
+    caplog.set_level("DEBUG", logger=move_images.logger.name)
+
+    with Session(engine) as session:
+        assert move_image(session, image_id, CUTOFF)
+
+    assert _files(watch) == []
+    assert _files(processed) == ["cam01/a.jpg"]
+    # tried for the new sub-folder and the copy, with the owner of the original
+    targets = [processed / "cam01", processed / "cam01/.a.jpg.part"]
+    assert changed == [(path, owner.st_uid, owner.st_gid) for path in targets]
+    for path in targets:
+        assert f"Could not change the owner of {path}" in caplog.text
+
+
 @pytest.mark.parametrize(
     ("analyzed_at", "file_status"),
     [
