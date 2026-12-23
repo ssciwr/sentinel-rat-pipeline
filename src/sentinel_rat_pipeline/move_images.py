@@ -18,16 +18,19 @@ import os
 import shutil
 from collections import defaultdict
 from dataclasses import dataclass, field
-from datetime import date, datetime
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path, PurePosixPath
 
 from dashboard.db.analysis_result import day_of
 from dashboard.db.data_model import ImageCapture
 from dashboard.db.image import image_crud
-from sqlalchemy import select
+from sqlalchemy import Engine, select
+from sqlalchemy.exc import InterfaceError, OperationalError
 from sqlalchemy.orm import Session
 
 from sentinel_rat_pipeline.config import settings
+from sentinel_rat_pipeline.scripts.persist_results import LOOKUP_CHUNK_SIZE
+from sentinel_rat_pipeline.scripts.watch_inputs import list_images
 
 logger = logging.getLogger(__name__)
 
@@ -76,6 +79,90 @@ def days_to_move(
     ]
 
 
+def run_move(engine: Engine, tz: str, now: datetime | None = None) -> bool:
+    """Move all analysis days that are due (see ``days_to_move``).
+
+    An image that fails is logged, and the others are still moved. Return False if
+    an image failed or the database was not available, so that the run is tried again.
+    """
+
+    now = now or datetime.now(UTC)
+    analyzed_before = now - timedelta(days=settings.keep_analyzed_days)
+    moved = failed = 0
+    try:
+        with Session(engine) as session:
+            failed += _remove_leftovers(session)
+            days = days_to_move(session, analyzed_before, tz)
+        for day in days:
+            for image_id in day.image_ids:
+                try:
+                    with Session(engine) as session:
+                        moved += move_image(session, image_id, analyzed_before)
+                except (OperationalError, InterfaceError):
+                    raise  # the database is not available: the others would fail too
+                except Exception as exc:
+                    logger.error(
+                        "Could not move image %s of %s: %s", image_id, day.day, exc
+                    )
+                    failed += 1
+    except Exception:
+        logger.exception("Moving the images stopped after %s image(s)", moved)
+        return False
+
+    logger.info(
+        "Moved %s image(s) of %s camera(s) and day(s), %s failed "
+        "(including deleting left over from the last run)",
+        moved,
+        len(days),
+        failed,
+    )
+    return failed == 0
+
+
+def _remove_leftovers(session: Session) -> int:
+    """Remove originals that are still in the watch folder although the image is
+    marked ``moved``, e.g. after a crash just before the original was removed.
+
+    An original is only removed if it is identical to the stored copy.
+
+    Return the number of originals that could not be checked or removed.
+    """
+
+    watch_folder = Path(settings.watch_folder)
+    image_paths = [
+        str(Path(file).relative_to(watch_folder))
+        for file in list_images(settings.watch_folder)
+    ]
+    failed = 0
+    for start in range(0, len(image_paths), LOOKUP_CHUNK_SIZE):
+        rows = session.execute(
+            select(ImageCapture.image_path, ImageCapture.stored_path).where(
+                ImageCapture.image_path.in_(
+                    image_paths[start : start + LOOKUP_CHUNK_SIZE]
+                ),
+                ImageCapture.file_status == "moved",
+                ImageCapture.stored_path.is_not(None),
+            )
+        )
+        for image_path, stored_path in rows:
+            source, stored = watch_folder / image_path, Path(stored_path)
+            try:
+                if stored.is_file() and filecmp.cmp(source, stored, shallow=False):
+                    source.unlink()
+                    logger.info("Removed %s, already moved to %s", source, stored)
+                else:
+                    logger.warning(
+                        "Keeping %s: it is marked as moved, but %s is missing or "
+                        "different",
+                        source,
+                        stored,
+                    )
+            except OSError as exc:
+                logger.error("Could not remove %s: %s", source, exc)
+                failed += 1
+    return failed
+
+
 def move_image(session: Session, image_id: int, analyzed_before: datetime) -> bool:
     """Move one image to the processed folder and store its new path.
 
@@ -84,8 +171,8 @@ def move_image(session: Session, image_id: int, analyzed_before: datetime) -> bo
     before that also because the watcher reports the removal as a deletion (see
     ``delete_result``).
 
-    Return False if the image is not to be moved anymore, e.g. because it was removed
-    from the watch folder since it was selected.
+    Return False if the image is not to be moved anymore, e.g. because its row changed
+    since it was selected, or if its file is not found.
     """
 
     # locked until the commit in mark_image_as_moved, so that nothing else (e.g. the
@@ -108,6 +195,12 @@ def move_image(session: Session, image_id: int, analyzed_before: datetime) -> bo
         raise ValueError(f"{image_path} is outside the watch folder")
     source = Path(settings.watch_folder) / relative
     destination = Path(settings.processed_folder) / relative
+
+    if not source.is_file():
+        # e.g. removed while the watcher was not running
+        logger.warning("Not moving %s: the file is not found", source)
+        session.rollback()
+        return False
 
     _make_parent_folders(relative)
     _copy_verified(source, destination)
@@ -139,10 +232,15 @@ def _copy_verified(source: Path, destination: Path) -> None:
 
     The copy has a temporary name until it is complete, so an incomplete copy is never
     mistaken for the image.
+
+    An identical file at the destination is reused, e.g. if the database could not be
+    updated after an earlier copy. A different one is never overwritten.
     """
 
     if destination.exists():
-        raise FileExistsError(f"{destination} already exists")
+        if filecmp.cmp(source, destination, shallow=False):
+            return
+        raise FileExistsError(f"{destination} already exists and is different")
 
     # no image suffix; a leftover of an interrupted copy is overwritten by the next one
     partial = destination.with_name(f".{destination.name}.part")

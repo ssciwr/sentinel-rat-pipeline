@@ -8,17 +8,25 @@ from zoneinfo import ZoneInfo
 
 import pytest
 from dashboard.db.data_model import Camera, ImageCapture
-from sqlalchemy import Engine, delete
+from sqlalchemy import Engine, create_engine, delete
+from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session
 
 from sentinel_rat_pipeline import move_images
 from sentinel_rat_pipeline.config import Settings
-from sentinel_rat_pipeline.move_images import DayToMove, days_to_move, move_image
+from sentinel_rat_pipeline.move_images import (
+    DayToMove,
+    days_to_move,
+    move_image,
+    run_move,
+)
 
 TZ = "Europe/Berlin"
 LOCATION = "SRID=4326;POINT(80.6 7.3)"
 CUTOFF = datetime(2026, 12, 1, 12, tzinfo=UTC)
 CONTENT = b"image content"
+# run_move at this time moves images analyzed at or before CUTOFF
+NOW = CUTOFF + timedelta(days=45)
 
 
 @pytest.fixture
@@ -230,3 +238,151 @@ def test_move_image_rejects_paths_outside_the_watch_folder(
 
     with Session(engine) as session, pytest.raises(ValueError, match="outside"):
         move_image(session, image_id, CUTOFF)
+
+
+def _status(engine, image_id: int) -> tuple[str, str | None]:
+    with Session(engine) as session:
+        image = session.get(ImageCapture, image_id)
+        return image.file_status, image.stored_path
+
+
+def test_run_move_moves_only_days_that_are_due(engine, folders) -> None:
+    watch, processed = folders
+    paths = ["cam01/a.jpg", "cam01/b.jpg", "cam02/a.jpg", "cam02/late.jpg"]
+    for path in paths:
+        _write(watch, path)
+    with Session(engine) as session, session.begin():
+        cam1, cam2 = _add_camera(session, "cam01"), _add_camera(session, "cam02")
+        for path in paths[:2]:
+            _add_image(session, cam1, path)
+        _add_image(session, cam2, paths[2])
+        _add_image(session, cam2, paths[3], analyzed_at=CUTOFF + timedelta(days=1))
+
+    assert run_move(engine, TZ, now=NOW) is True
+    assert _files(processed) == paths[:2]
+    assert _files(watch) == paths[2:]
+
+    # the late image is old enough one day later
+    assert run_move(engine, TZ, now=NOW + timedelta(days=1)) is True
+    assert _files(processed) == paths
+    assert _files(watch) == []
+
+
+def test_run_move_continues_after_a_failed_image(
+    engine, folders, caplog: pytest.LogCaptureFixture
+) -> None:
+    watch, processed = folders
+    for path in ("a.jpg", "b.jpg", "c.jpg"):
+        _write(watch, path)
+    (processed / "b.jpg").write_bytes(b"other image")
+    with Session(engine) as session, session.begin():
+        cam = _add_camera(session, "cam01")
+        ids = [_add_image(session, cam, f"{name}.jpg") for name in "abc"]
+
+    assert run_move(engine, TZ, now=NOW) is False
+
+    assert _files(watch) == ["b.jpg"]
+    assert (processed / "b.jpg").read_bytes() == b"other image"
+    assert [_status(engine, i)[0] for i in ids] == ["moved", "in_watch_folder", "moved"]
+    assert "already exists and is different" in caplog.text
+
+
+def test_run_move_reuses_the_copy_if_the_database_update_failed(
+    engine, folders, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    watch, processed = folders
+    _write(watch, "a.jpg")
+    with Session(engine) as session, session.begin():
+        image_id = _add_image(session, _add_camera(session, "cam01"), "a.jpg")
+    with monkeypatch.context() as patch:
+        patch.setattr(move_images.image_crud, "mark_image_as_moved", _fail)
+        assert run_move(engine, TZ, now=NOW) is False
+    assert _files(watch) == _files(processed) == ["a.jpg"]
+
+    assert run_move(engine, TZ, now=NOW) is True
+
+    assert _files(watch) == []
+    assert _files(processed) == ["a.jpg"]
+    assert _status(engine, image_id) == ("moved", str(processed / "a.jpg"))
+
+
+def test_run_move_removes_the_original_left_by_an_interrupted_run(
+    engine, folders, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    watch, processed = folders
+    _write(watch, "cam01/a.jpg")
+    with Session(engine) as session, session.begin():
+        image_id = _add_image(session, _add_camera(session, "cam01"), "cam01/a.jpg")
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "unlink", _fail)
+        assert run_move(engine, TZ, now=NOW) is False
+        # the original can still not be removed
+        assert run_move(engine, TZ, now=NOW) is False
+    assert _status(engine, image_id)[0] == "moved"
+    assert _files(watch) == ["cam01/a.jpg"]
+
+    assert run_move(engine, TZ, now=NOW) is True
+
+    assert _files(watch) == []
+    assert (processed / "cam01/a.jpg").read_bytes() == CONTENT
+
+
+@pytest.mark.parametrize("stored", [None, b"other image"])
+def test_run_move_keeps_an_original_that_differs_from_the_stored_copy(
+    engine, folders, caplog: pytest.LogCaptureFixture, stored: bytes | None
+) -> None:
+    watch, processed = folders
+    _write(watch, "a.jpg")
+    if stored is not None:
+        (processed / "a.jpg").write_bytes(stored)
+    with Session(engine) as session, session.begin():
+        cam = _add_camera(session, "cam01")
+        image_id = _add_image(session, cam, "a.jpg", file_status="moved")
+        session.get(ImageCapture, image_id).stored_path = str(processed / "a.jpg")
+
+    # trying again would not help, so it is not a failure
+    assert run_move(engine, TZ, now=NOW) is True
+
+    assert (watch / "a.jpg").read_bytes() == CONTENT
+    assert "missing or different" in caplog.text
+
+
+def test_run_move_skips_an_image_whose_file_is_not_found(
+    engine, folders, caplog: pytest.LogCaptureFixture
+) -> None:
+    _, processed = folders
+    with Session(engine) as session, session.begin():
+        image_id = _add_image(session, _add_camera(session, "cam01"), "cam01/a.jpg")
+
+    assert run_move(engine, TZ, now=NOW) is True
+
+    assert list(processed.iterdir()) == []
+    assert _status(engine, image_id) == ("in_watch_folder", None)
+    assert "the file is not found" in caplog.text
+
+
+def test_run_move_stops_if_the_database_is_not_available(folders) -> None:
+    watch, _ = folders
+    _write(watch, "a.jpg")
+    offline = create_engine("postgresql+psycopg://user:pass@127.0.0.1:1/db")
+
+    assert run_move(offline, TZ, now=NOW) is False
+    assert _files(watch) == ["a.jpg"]
+
+
+def test_run_move_stops_if_the_database_fails_during_the_run(
+    engine, folders, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls = []
+
+    def disconnected(session, image_id, analyzed_before):
+        calls.append(image_id)
+        raise OperationalError("statement", {}, Exception("connection lost"))
+
+    monkeypatch.setattr(move_images, "move_image", disconnected)
+    with Session(engine) as session, session.begin():
+        cam = _add_camera(session, "cam01")
+        ids = [_add_image(session, cam, f"{name}.jpg") for name in "ab"]
+
+    assert run_move(engine, TZ, now=NOW) is False
+    assert calls == ids[:1]
