@@ -6,6 +6,8 @@ Work in progress...
 
 Service that watches a folder (and its per-camera sub-folders) for new images, triggers `sentinel-rat-ml-pipeline` for analysis, and persists results to the PostgreSQL (PostGIS) database.
 
+Two more services use the same package: the [daily analysis](#daily-analysis) groups the results of each day into events, and [move images](#move-images) moves analyzed images out of the watch folder every month.
+
 ## Run with Docker Compose (recommended)
 
 From `sentinel-rat/`:
@@ -133,9 +135,9 @@ When an image is removed from the watch folder, its `image_capture` row is kept:
 - if the image is analyzed (`analyzed_at` is set), its `file_status` is set to `moved`;
 - otherwise the image was not meant to leave the watch folder: its `file_status` is set to `missing` and an error is logged. If the image is put back, its `file_status` is set to `in_watch_folder` again (when the watcher sees it, or at the next startup).
 
-Rows already marked `moved` (e.g. by the service that moved the image, together with its `stored_path`) can be deleted from the DB if needed.
+Rows already marked `moved` (e.g. by the service that [moves images](#move-images), together with their `stored_path`) are left as is. They can be deleted from the DB by hand if needed.
 
-With `FORCE_DELETE_IMAGE_IN_DB=true`, the row is deleted instead, together with its detections, classifications and corrections. The daily analysis results of the image are kept for later reference, but its camera and day can't be rebuilt anymore (see the README of sentinel-rat-dashboard).
+With `FORCE_DELETE_IMAGE_IN_DB=true`, the row is deleted instead, together with its detections, classifications and corrections, unless it is already marked `moved`: such an image was moved, not deleted, so its results are kept. The daily analysis results of the image are kept for later reference, but its camera and day can't be rebuilt anymore (see the README of sentinel-rat-dashboard).
 
 ## Daily analysis
 
@@ -190,16 +192,7 @@ Settings (environment variables):
 * The dashboard reads the same `ANALYSIS_TIME`, `EVENT_GAP_SECONDS` and `SINGLE_IMAGE_EVENT_LENGTH_SECONDS` itself; the scheduler refuses to start if they differ from its own values. Changing the event settings needs `--recompute-all`, since events already stored keep the settings they were built with
 * `HEALTH_FILE`: see [Health file](#health-file)
 
-## Health file
-
-With `HEALTH_FILE` set to a path, the watcher and the daily analysis scheduler report their health for the Docker healthcheck (see `health.py`): the file exists while the service is healthy. Without it (the default), no file is written.
-
-* Watcher (`sentinel_rat_pipeline.main`): healthy while the watchdog observer runs, from its start on, so also while the backlog of images at startup is processed. If its thread dies, the process keeps running but no image is processed anymore, so the file is removed and an error is logged.
-* Daily analysis scheduler: healthy while its last run (the catch-up at startup or the daily run) succeeded. A failed run removes the file until a later run succeeds. `--once`, `--date` and `--recompute-all` don't write it.
-
-The file is removed at startup, so a file left from before a restart of the container doesn't count. `sentinel-rat/docker-compose.yml` sets `HEALTH_FILE=/tmp/healthy` for both services and checks it with `test -f /tmp/healthy`.
-
-To run it once by hand with Docker, on the network of the `sentinel-rat` stack:
+To run the daily analysis once by hand with Docker, on the network of the `sentinel-rat` stack:
 
 ```bash
 docker run --rm --network sentinel-rat_sentinel-rat-net \
@@ -207,3 +200,61 @@ docker run --rm --network sentinel-rat_sentinel-rat-net \
   -e ANALYSIS_TZ=Europe/Berlin \
   sentinel-rat-pipeline:local python -m sentinel_rat_pipeline.daily_analysis --once
 ```
+
+## Move images
+
+`sentinel_rat_pipeline.move_images` moves analyzed images from the watch folder to the processed folder, which has the same structure: `watched-images/CAM01/x.jpg` becomes `processed-images/CAM01/x.jpg`. Moved images can still be viewed and corrected in the dashboard, which needs the processed folder at the same path (`PROCESSED_FOLDER_DOCKER`) for that.
+
+It runs as its own service (`move-images` in `sentinel-rat/docker-compose.yml`) with the pipeline image.
+
+```bash
+# scheduler: move the images every month on MOVE_IMAGES_DAY at MOVE_IMAGES_TIME
+python -m sentinel_rat_pipeline.move_images
+# move the images that are due now, then exit (exit code 1 if it failed)
+python -m sentinel_rat_pipeline.move_images --once
+```
+
+**Which images are moved.** Images are moved by whole analysis day (from `ANALYSIS_TIME` to `ANALYSIS_TIME`, see [Daily analysis](#daily-analysis)), separately for each camera. 
+
+* A day is moved once all of its images that are still in the watch folder were analyzed at least `KEEP_ANALYZED_DAYS` ago, so that users have time to check and correct the results. 
+* One newer or not yet analyzed image keeps the whole day of its camera in the watch folder. 
+* An image added after its day was moved follows once it is old enough itself. 
+
+With the defaults:
+
+| Images analyzed on | Run on 15 January | Run on 15 February |
+|---|---|---|
+| 1 December | moved (45 days) | |
+| 2 December | stay (44 days) | moved (75 days) |
+
+**How an image is moved.** The image is copied, the copy is compared with the original, the row in `image_capture` is updated (`file_status` is set to `moved`, `stored_path` to the new path; `image_path` doesn't change), and only then is the original removed. So no image is lost if a run is interrupted, and the next run finishes the work.
+
+**Special cases:**
+
+* An image fails, e.g. since the disk is full: it is logged and the others are still moved, but the run counts as failed.
+* The processed folder already has a file with this name: an identical file is reused. A different one is never overwritten, and the run counts as failed until one of the two files is renamed or removed by hand.
+* The file of an image is not found: a warning is logged and its row is not changed.
+* A moved image is put back into the watch folder: the next run removes it if it is identical to the stored copy, else it is kept and a warning is logged.
+
+**Failed runs.** A failed run is logged and tried again two weeks later at `MOVE_IMAGES_TIME`, or at the next monthly run if that comes first. Nothing is moved at startup, and the scheduler doesn't remember a failed run after a restart. If it was restarted after a failure, or was not running at the time of a run, use `--once` to move the images without waiting for the next month.
+
+Settings (environment variables):
+
+* `DATABASE_URL`
+* `WATCH_FOLDER_DOCKER`: the watch folder (default `/data/images`)
+* `PROCESSED_FOLDER_DOCKER`: folder to which the images are moved (default `/data/processed`). It is part of the `stored_path` of moved images, so don't change it once images were moved. It must exist and must not be inside the watch folder or the other way around, also not on the host, since the watcher would analyze the moved images again; the service refuses to start otherwise
+* `MOVE_IMAGES_DAY`: day of the month of the run, `1` to `28` (default `15`)
+* `MOVE_IMAGES_TIME`: local time of the run in `ANALYSIS_TZ` (default `13:00`)
+* `KEEP_ANALYZED_DAYS`: images stay in the watch folder for at least this many days after they were analyzed (default `45`)
+* `ANALYSIS_TZ`, `ANALYSIS_TIME`: must be the same as for the daily analysis
+* `HEALTH_FILE`: see [Health file](#health-file)
+
+## Health file
+
+With `HEALTH_FILE` set to a path, the watcher and the schedulers of the daily analysis and of moving images report their health for the Docker healthcheck (see `health.py`): the file exists while the service is healthy. Without it (the default), no file is written.
+
+* Watcher (`sentinel_rat_pipeline.main`): healthy while the watchdog observer runs, from its start on, so also while the backlog of images at startup is processed. If its thread dies, the process keeps running but no image is processed anymore, so the file is removed and an error is logged.
+* Daily analysis scheduler: healthy while its last run (the catch-up at startup or the daily run) succeeded. A failed run removes the file until a later run succeeds. `--once`, `--date` and `--recompute-all` don't write it.
+* Move scheduler: healthy once its settings are checked, until a run fails; a failed run removes the file until a later run of the scheduler succeeds. `--once` doesn't write it.
+
+The file is removed at startup, so a file left from before a restart of the container doesn't count. `sentinel-rat/docker-compose.yml` sets `HEALTH_FILE=/tmp/healthy` for these services and checks it with `test -f /tmp/healthy`.
