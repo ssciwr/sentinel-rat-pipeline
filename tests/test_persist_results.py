@@ -7,7 +7,6 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 from dashboard.db.data_model import (
-    Base,
     Camera,
     ImageCapture,
     MLModel,
@@ -15,7 +14,7 @@ from dashboard.db.data_model import (
     SpeciesClassification,
     Taxonomy,
 )
-from sqlalchemy import create_engine, func, select, text
+from sqlalchemy import Engine, create_engine, func, select
 from sqlalchemy.orm import Session
 
 from sentinel_rat_pipeline.config import Settings
@@ -360,28 +359,12 @@ def test_persist_results_unknown_camera(monkeypatch: pytest.MonkeyPatch) -> None
 
 
 @pytest.fixture(scope="module")
-def db_url():
-    testcontainers = pytest.importorskip("testcontainers.community.postgres")
-    try:
-        container = testcontainers.PostgresContainer(
-            "postgis/postgis:17-3.5", driver="psycopg"
-        )
-        container.start()
-    except Exception as exc:
-        pytest.skip(f"Docker not available: {exc}")
-
-    url = container.get_connection_url()
-    engine = create_engine(url)
-    with engine.begin() as conn:
-        conn.execute(text("CREATE EXTENSION IF NOT EXISTS postgis"))
-    Base.metadata.create_all(engine)
+def db_url(engine: Engine) -> str:
+    """URL of the database of conftest.py, with two cameras."""
     with Session(engine) as session, session.begin():
         session.add(Camera(name="cam01", location="SRID=4326;POINT(80.6 7.3)"))
         session.add(Camera(name="hd-zoo-01", location="SRID=4326;POINT(8.66 49.42)"))
-    engine.dispose()
-
-    yield url
-    container.stop()
+    return engine.url.render_as_string(hide_password=False)
 
 
 @pytest.fixture
@@ -750,6 +733,30 @@ def test_delete_result_force_deletes_image_not_analyzed(
     with Session(db_settings) as session:
         for table in (ImageCapture, ObjectDetection, SpeciesClassification):
             assert session.scalar(select(func.count()).select_from(table)) == 0
+
+
+def test_delete_result_force_keeps_moved_image(
+    db_settings, db_url, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(
+        "sentinel_rat_pipeline.scripts.persist_results.settings",
+        Settings(database_url=db_url, force_delete_image_in_db=True),
+    )
+    image_path = "cam01/20260730_115638.jpg"
+    stored_path = f"/data/processed/{image_path}"
+    persist_results(image_path, RESULT, f"/data/images/{image_path}")
+    with Session(db_settings) as session, session.begin():
+        image = session.scalars(select(ImageCapture)).one()
+        image.analyzed_at = datetime.now(timezone.utc)
+        image.file_status = "moved"
+        image.stored_path = stored_path
+
+    delete_result(image_path)
+
+    with Session(db_settings) as session:
+        image = session.scalars(select(ImageCapture)).one()
+        assert (image.file_status, image.stored_path) == ("moved", stored_path)
+        assert session.scalar(select(func.count()).select_from(ObjectDetection)) == 2
 
 
 def test_persist_results_skips_already_stored_image(db_settings) -> None:

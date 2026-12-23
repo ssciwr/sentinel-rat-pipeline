@@ -11,7 +11,6 @@ from zoneinfo import ZoneInfo
 import pytest
 from dashboard.db.data_model import (
     AnalysisDay,
-    Base,
     Camera,
     DailyAnalysisResult,
     Event,
@@ -21,7 +20,7 @@ from dashboard.db.data_model import (
     SpeciesClassification,
     Taxonomy,
 )
-from sqlalchemy import create_engine, select, text
+from sqlalchemy import select, text
 from sqlalchemy.orm import Session
 
 from sentinel_rat_pipeline import config, daily_analysis, health
@@ -419,24 +418,6 @@ def test_module_exits_with_the_code_of_main(monkeypatch: pytest.MonkeyPatch) -> 
 
 
 # --- integration test against a real PostGIS database ---
-
-
-@pytest.fixture(scope="module")
-def engine():
-    testcontainers = pytest.importorskip("testcontainers.community.postgres")
-    try:
-        container = testcontainers.PostgresContainer(
-            "postgis/postgis:17-3.5", driver="psycopg"
-        )
-        container.start()
-    except Exception as exc:
-        pytest.skip(f"Docker not available: {exc}")
-
-    engine = create_engine(container.get_connection_url())
-    Base.metadata.create_all(engine)
-    yield engine
-    engine.dispose()
-    container.stop()
 
 
 def _add_image(session: Session, captured_at: datetime, path: str) -> None:
