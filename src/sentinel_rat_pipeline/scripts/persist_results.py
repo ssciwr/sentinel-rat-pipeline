@@ -407,14 +407,28 @@ def delete_result(image_path: str) -> None:
     ``missing`` and an error is logged. Rows already marked ``moved`` (e.g.
     with their ``stored_path``) or ``missing`` are left as is. The rows
     themselves are kept. If ``settings.force_delete_image_in_db`` is set,
-    all rows for the image are deleted regardless of ``analyzed_at``,
-    along with their detections, classifications, and corrections (via ORM cascades).
+    the rows for the image are deleted regardless of ``analyzed_at``,
+    along with their detections, classifications, and corrections (via ORM cascades),
+    except rows already marked ``moved``: the image was moved to the processed
+    folder, not deleted, so its results are kept.
+
+    What happens when the move service moves an image out of the watch folder:
+
+    1. It copies the image to the processed folder.
+    2. It marks the row as ``moved`` and sets its ``stored_path``.
+    3. It removes the original from the watch folder.
+    4. The watcher reports the removal as a deletion and calls this function.
+    5. The row is found, since ``image_path`` is still the original path, and is
+       left as is, since it is already marked ``moved``.
     """
 
     with Session(_engine(settings.database_url)) as session, session.begin():
         statement = select(ImageCapture).where(ImageCapture.image_path == image_path)
         if settings.force_delete_image_in_db:
-            images = session.scalars(statement).all()
+            # moving an image out of the watch folder is also reported as a deletion
+            images = session.scalars(
+                statement.where(ImageCapture.file_status != "moved")
+            ).all()
             for image in images:
                 session.delete(image)
             logger.info(

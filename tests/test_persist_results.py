@@ -752,6 +752,30 @@ def test_delete_result_force_deletes_image_not_analyzed(
             assert session.scalar(select(func.count()).select_from(table)) == 0
 
 
+def test_delete_result_force_keeps_moved_image(
+    db_settings, db_url, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(
+        "sentinel_rat_pipeline.scripts.persist_results.settings",
+        Settings(database_url=db_url, force_delete_image_in_db=True),
+    )
+    image_path = "cam01/20260730_115638.jpg"
+    stored_path = f"/data/processed/{image_path}"
+    persist_results(image_path, RESULT, f"/data/images/{image_path}")
+    with Session(db_settings) as session, session.begin():
+        image = session.scalars(select(ImageCapture)).one()
+        image.analyzed_at = datetime.now(timezone.utc)
+        image.file_status = "moved"
+        image.stored_path = stored_path
+
+    delete_result(image_path)
+
+    with Session(db_settings) as session:
+        image = session.scalars(select(ImageCapture)).one()
+        assert (image.file_status, image.stored_path) == ("moved", stored_path)
+        assert session.scalar(select(func.count()).select_from(ObjectDetection)) == 2
+
+
 def test_persist_results_skips_already_stored_image(db_settings) -> None:
     image_id = persist_results(
         "cam01/20260730_115638.jpg", RESULT, "/data/images/cam01/20260730_115638.jpg"
