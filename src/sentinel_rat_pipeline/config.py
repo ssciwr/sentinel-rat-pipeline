@@ -66,11 +66,24 @@ class Settings(BaseSettings):
     clas_conf_threshold: float = Field(
         default=0.0, ge=0, le=1, alias="CLAS_CONF_THRESHOLD"
     )
+    # analyzed images are moved from the watch folder to this folder, which has the
+    # same structure. The path is stored in the database (stored_path), so it must not
+    # change once images were moved
+    processed_folder: str = Field(
+        default="/data/processed", alias="PROCESSED_FOLDER_DOCKER"
+    )
+    # day of the month and local time (in ANALYSIS_TZ) at which the images are moved;
+    # at most 28, so that no month is skipped
+    move_images_day: int = Field(default=15, ge=1, le=28, alias="MOVE_IMAGES_DAY")
+    move_images_time: time = Field(default=time(13, 0), alias="MOVE_IMAGES_TIME")
+    # images stay in the watch folder for at least this many days after they were
+    # analyzed; an analysis day is only moved as a whole (per camera)
+    keep_analyzed_days: int = Field(default=45, ge=0, alias="KEEP_ANALYZED_DAYS")
     # file that exists while the service is healthy, for the Docker healthcheck
     # (see health.py); None writes no file
     health_file: Path | None = Field(default=None, alias="HEALTH_FILE")
 
-    @field_validator("analysis_time")
+    @field_validator("analysis_time", "move_images_time")
     @classmethod
     def _local_time(cls, value: time) -> time:
         if value.tzinfo is not None:
